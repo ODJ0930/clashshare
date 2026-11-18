@@ -284,6 +284,11 @@ ensure_env_file() {
         env_set CLASHSHARE_SYNC_INTERVAL "$DEFAULT_SYNC_INTERVAL" \
             "# 3x-ui 同步间隔（秒），由 serve 进程内的后台线程执行"
     fi
+    if ! env_has CLASHSHARE_ALLOWED_ORIGINS; then
+        env_set CLASHSHARE_ALLOWED_ORIGINS "" \
+"# 后台写操作会校验浏览器 Origin。若反向代理改写了 Host（如 proxy_set_header Host 127.0.0.1）
+# 且未传 X-Forwarded-Host，请在此填写对外访问的域名，逗号分隔，例如 panel.example.com"
+    fi
 }
 
 export_env_file() {

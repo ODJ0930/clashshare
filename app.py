@@ -5659,7 +5659,8 @@ def _database_file_path():
 
 
 def _migration_backup_dir():
-    return INSTANCE_DIR / 'backups'
+    # 备份放在数据库所在目录旁，CLASHSHARE_DB 指向别处时也不会写进代码目录
+    return DATABASE_PATH.parent / 'backups'
 
 
 def _backup_before_migration(from_version):
