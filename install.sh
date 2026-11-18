@@ -82,6 +82,7 @@ cleanup() {
 # 故意使用单引号：$? 等在 trap 触发时才展开
 # shellcheck disable=SC2016
 ERR_TRAP='on_error $? $LINENO "$BASH_COMMAND"'
+# shellcheck disable=SC2064
 trap "$ERR_TRAP" ERR
 trap cleanup EXIT
 
@@ -91,6 +92,7 @@ run_checked() {
     trap - ERR
     set +e
     (
+        # shellcheck disable=SC2064
         trap "$ERR_TRAP" ERR
         trap cleanup_temps EXIT
         set -e
@@ -98,6 +100,7 @@ run_checked() {
     )
     RUN_RC=$?
     set -e
+    # shellcheck disable=SC2064
     trap "$ERR_TRAP" ERR
 }
 
