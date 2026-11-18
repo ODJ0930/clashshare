@@ -3,9 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>管理面板 - Clash 订阅管理系统</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}?v=20260928-3">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=20261118">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}?v=20261118">
 </head>
 <body class="admin-dashboard">
     <div class="dashboard">
@@ -13,7 +14,7 @@
         <aside class="sidebar">
             <div class="sidebar-header">
                 <h2><span class="brand-mark" data-lucide="network" aria-hidden="true"></span>ClashShare</h2>
-                <p class="admin-name">👤 {{ session.username }}</p>
+                <p class="admin-name">👤 <span data-session-username>{{ session.username }}</span></p>
             </div>
             
             <nav class="sidebar-nav">
@@ -53,15 +54,15 @@
             </nav>
             
             <div class="sidebar-footer">
-                <a href="/logout" class="btn btn-secondary btn-block">退出登录</a>
+                <button type="button" class="btn btn-secondary btn-block" data-action="logout">退出登录</button>
             </div>
         </aside>
         
         <!-- 主内容区 -->
         <main class="main-content">
             <header class="workspace-header">
-                <div class="workspace-breadcrumb"><span>ClashShare</span><span class="breadcrumb-divider">/</span><span>管理控制台</span></div>
-                <span class="workspace-account"><span data-lucide="circle-user-round" aria-hidden="true"></span>管理员</span>
+                <nav class="workspace-breadcrumb" aria-label="当前位置"><span>ClashShare</span><span class="breadcrumb-divider" aria-hidden="true">/</span><span id="breadcrumbCurrent" aria-current="page">概览</span></nav>
+                <span class="workspace-account"><span data-lucide="circle-user-round" aria-hidden="true"></span><span data-session-username>{{ session.username }}</span></span>
             </header>
             <!-- 概览 -->
             <div id="overview-tab" class="tab-content active">
@@ -116,10 +117,10 @@
             <div id="subscriptions-tab" class="tab-content">
                 <div class="tab-header">
                     <h1>📡 订阅管理</h1>
-                    <button class="btn btn-primary" onclick="showAddSubscriptionModal()">➕ 创建分组</button>
+                    <button type="button" class="btn btn-primary" data-action="showAddSubscriptionModal">➕ 创建分组</button>
                 </div>
                 
-                <div class="info-box" style="margin-bottom: 20px;">
+                <div class="info-box info-box--spaced">
                     <p><strong>💡 说明：</strong>订阅管理用于创建节点分组。在节点管理中添加节点时，可以选择归属到某个分组。</p>
                 </div>
                 
@@ -130,6 +131,7 @@
                                 <th>分组名称</th>
                                 <th>所属用户</th>
                                 <th>节点数</th>
+                                <th>状态</th>
                                 <th>创建时间</th>
                                 <th>操作</th>
                             </tr>
@@ -144,20 +146,20 @@
                 <div class="tab-header">
                     <h1>🌐 节点管理</h1>
                     <div class="header-actions">
-                        <button class="btn btn-danger" id="batchDeleteBtn" onclick="batchDeleteNodes()" style="display: none;">🗑️ 批量删除</button>
-                        <button class="btn btn-success" onclick="showBatchImportModal()">📥 批量导入</button>
-                        <button class="btn btn-info" onclick="showManualCreateNodeModal()">✏️ 手动创建</button>
-                        <button class="btn btn-primary" onclick="showAddNodeModal()">➕ 添加节点</button>
+                        <button type="button" class="btn btn-danger" id="batchDeleteBtn" data-action="batchDeleteNodes" hidden>🗑️ 批量删除</button>
+                        <button type="button" class="btn btn-success" data-action="showBatchImportModal">📥 批量导入</button>
+                        <button type="button" class="btn btn-info" data-action="showManualCreateNodeModal">✏️ 手动创建</button>
+                        <button type="button" class="btn btn-primary" data-action="showAddNodeModal">➕ 添加节点</button>
                     </div>
                 </div>
                 
                 <div class="table-container">
-                    <p class="node-order-help">拖动排序列中的 ⠿ 手柄调整节点顺序，松手自动保存，订阅中的节点也会按此顺序排列。<span id="nodeOrderStatus" role="status" aria-live="polite"></span></p>
+                    <p class="node-order-help">拖动排序列中的 ⠿ 手柄调整节点顺序（也可聚焦手柄后按方向键，或点击序号移动到指定位置），松手自动保存，订阅中的节点也会按此顺序排列。<span id="nodeOrderStatus" role="status" aria-live="polite"></span></p>
                     <table id="nodes-table" class="record-grid">
                         <thead>
                             <tr>
-                                <th style="width: 40px;">
-                                    <input type="checkbox" id="selectAllNodes" onchange="toggleAllNodeSelection()" title="全选/取消全选">
+                                <th class="col-select">
+                                    <input type="checkbox" id="selectAllNodes" data-change="toggleAllNodeSelection" aria-label="全选 / 取消全选节点" title="全选 / 取消全选">
                                 </th>
                                 <th>节点名称</th>
                                 <th>协议</th>
@@ -176,10 +178,10 @@
             <div id="users-tab" class="tab-content">
                 <div class="tab-header">
                     <h1>👥 用户管理</h1>
-                    <button class="btn btn-primary" onclick="showAddUserModal()">➕ 添加用户</button>
+                    <button type="button" class="btn btn-primary" data-action="showAddUserModal">➕ 添加用户</button>
                 </div>
                 
-                <div class="info-box" style="margin-bottom: 20px;">
+                <div class="info-box info-box--spaced">
                     <p><strong>💡 说明：</strong>用户管理用于创建不同的分组，每个分组可以分配不同的订阅链接，所有订阅下的节点会聚合到用户的专属订阅链接中。</p>
                 </div>
                 
@@ -187,7 +189,7 @@
                     <table id="users-table" class="record-grid">
                         <thead>
                             <tr>
-                                <th style="width: 42px;"></th>
+                                <th class="col-expand" aria-label="展开"></th>
                                 <th>名称</th>
                                 <th>备注</th>
                                 <th>配置模板</th>
@@ -209,12 +211,12 @@
                 <div class="tab-header">
                     <h1>📝 模板管理</h1>
                     <div class="header-actions">
-                        <button class="btn btn-success" onclick="showImportTemplateModal()">📤 导入配置文件</button>
-                        <button class="btn btn-primary" onclick="showAddTemplateModal()">➕ 创建模板</button>
+                        <button type="button" class="btn btn-success" data-action="showImportTemplateModal">📤 导入配置文件</button>
+                        <button type="button" class="btn btn-primary" data-action="showAddTemplateModal">➕ 创建模板</button>
                     </div>
                 </div>
                 
-                <div class="info-box" style="margin-bottom: 20px;">
+                <div class="info-box info-box--spaced">
                     <p><strong>💡 说明：</strong>模板用于自定义Clash配置的proxy-groups和rules部分。在模板中使用 <code>PROXY_NODES</code> 占位符代表所有节点。</p>
                 </div>
                 
@@ -239,10 +241,10 @@
             <div id="relay-tab" class="tab-content">
                 <div class="tab-header">
                     <h1>🔗 生成链式代理</h1>
-                    <button class="btn btn-primary" onclick="showCreateRelayModal()">➕ 创建链式节点</button>
+                    <button type="button" class="btn btn-primary" data-action="showCreateRelayModal">➕ 创建链式节点</button>
                 </div>
                 
-                <div class="info-box" style="margin-bottom: 20px;">
+                <div class="info-box info-box--spaced">
                     <h3>💡 什么是链式代理（Relay）？</h3>
                     <p>链式代理允许数据依次通过多个代理节点，实现多级跳转。例如：<strong>你的设备 → 前置节点 → 后置节点 → 目标网站</strong></p>
                     <p><strong>使用场景：</strong></p>
@@ -275,9 +277,9 @@
                 <div class="tab-header">
                     <h1>🔌 对接3x-ui后端</h1>
                     <div class="header-actions">
-                        <button class="btn btn-secondary" onclick="loadXuiDashboard()">刷新</button>
-                        <button class="btn btn-success" onclick="showXuiBackendModal()">新增后端</button>
-                        <button class="btn btn-info" onclick="showAddXuiInboundModal()">新建入站节点</button>
+                        <button type="button" class="btn btn-secondary" data-action="loadXuiDashboard">刷新</button>
+                        <button type="button" class="btn btn-success" data-action="showXuiBackendModal">新增后端</button>
+                        <button type="button" class="btn btn-info" data-action="showAddXuiInboundModal">新建入站节点</button>
                     </div>
                 </div>
 
@@ -307,7 +309,7 @@
                         <div class="info-box">
                             <div class="info-item">
                                 <span class="info-label">当前用户名：</span>
-                                <span class="info-value" id="current-username">{{ session.username }}</span>
+                                <span class="info-value" id="current-username" data-session-username>{{ session.username }}</span>
                             </div>
                             <div class="info-item">
                                 <span class="info-label">账户创建时间：</span>
@@ -321,14 +323,14 @@
                         <h2>✏️ 修改用户名</h2>
                         <div class="settings-form">
                             <div class="form-group">
-                                <label>新用户名</label>
+                                <label for="new-username">新用户名</label>
                                 <input type="text" id="new-username" placeholder="至少3位字符">
                             </div>
                             <div class="form-group">
-                                <label>确认密码</label>
+                                <label for="username-password">确认密码</label>
                                 <input type="password" id="username-password" placeholder="输入当前密码以确认">
                             </div>
-                            <button class="btn btn-primary" onclick="changeUsername()">保存用户名</button>
+                            <button type="button" class="btn btn-primary" data-action="changeUsername">保存用户名</button>
                         </div>
                     </div>
                     
@@ -337,18 +339,18 @@
                         <h2>🔐 修改密码</h2>
                         <div class="settings-form">
                             <div class="form-group">
-                                <label>当前密码</label>
+                                <label for="current-password">当前密码</label>
                                 <input type="password" id="current-password" placeholder="输入当前密码">
                             </div>
                             <div class="form-group">
-                                <label>新密码</label>
+                                <label for="new-password">新密码</label>
                                 <input type="password" id="new-password" placeholder="至少6位字符">
                             </div>
                             <div class="form-group">
-                                <label>确认新密码</label>
+                                <label for="confirm-password">确认新密码</label>
                                 <input type="password" id="confirm-password" placeholder="再次输入新密码">
                             </div>
-                            <button class="btn btn-primary" onclick="changePassword()">修改密码</button>
+                            <button type="button" class="btn btn-primary" data-action="changePassword">修改密码</button>
                         </div>
                     </div>
                     
@@ -370,232 +372,231 @@
     </div>
     
     <!-- 添加订阅模态框 -->
-    <div id="addSubscriptionModal" class="modal">
-        <div class="modal-content">
+    <div id="addSubscriptionModal" class="modal" aria-hidden="true">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="addSubscriptionModal-title">
             <div class="modal-header">
-                <h2>创建订阅分组</h2>
-                <span class="close" onclick="closeModal('addSubscriptionModal')">&times;</span>
+                <h2 id="addSubscriptionModal-title">创建订阅分组</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 创建节点分组后，您可以在节点管理中添加节点到此分组，或者直接在此分组中管理节点。</p>
                 </div>
                 <div class="form-group">
-                    <label>分组名称</label>
+                    <label for="subName">分组名称</label>
                     <input type="text" id="subName" placeholder="例如: 香港节点组">
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addSubscriptionModal')">取消</button>
-                <button class="btn btn-primary" onclick="addSubscription()">创建</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="addSubscription">创建</button>
             </div>
         </div>
     </div>
     
     <!-- 添加节点模态框 -->
-    <div id="addNodeModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="addNodeModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="addNodeModal-title">
             <div class="modal-header">
-                <h2>添加节点</h2>
-                <span class="close" onclick="closeModal('addNodeModal')">&times;</span>
+                <h2 id="addNodeModal-title">添加节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 支持多种格式：</p>
-                    <ul style="margin: 5px 0 0 20px;">
+                    <ul class="info-list">
                         <li>节点分享链接：ss://, vmess://, trojan://, vless://, anytls:// 等</li>
                         <li>YAML 格式：- {name: xxx, server: xxx, port: xxx, type: xxx, ...}</li>
                         <li>或不带 "- " 前缀：{name: xxx, server: xxx, ...}</li>
                     </ul>
                 </div>
                 <div class="form-group">
-                    <label>自定义名称（可选）</label>
+                    <label for="nodeName">自定义名称（可选）</label>
                     <input type="text" id="nodeName" placeholder="留空使用节点原始名称">
-                    <small style="color: #666;">⚠️ 仅对节点链接生效，YAML格式会使用配置中的name</small>
+                    <small class="form-hint">⚠️ 仅对节点链接生效，YAML格式会使用配置中的name</small>
                 </div>
                 <div class="form-group">
-                    <label>节点配置</label>
+                    <label for="nodeUrl">节点配置</label>
                     <textarea id="nodeUrl" rows="6" placeholder="支持格式：&#10;1. 节点链接：ss://...、vmess://...、anytls://... 等&#10;2. YAML 格式：- {name: 香港01, server: hk.com, port: 443, type: trojan, password: xxx, ...}&#10;3. 或不带前缀：{name: 香港01, ...}"></textarea>
                 </div>
                 <div class="form-group">
-                    <label>所属分组（可选）</label>
+                    <label for="nodeSubscription">所属分组（可选）</label>
                     <select id="nodeSubscription">
                         <option value="">不归属任何分组</option>
                     </select>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addNodeModal')">取消</button>
-                <button class="btn btn-primary" onclick="addNode()">添加</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="addNode">添加</button>
             </div>
         </div>
     </div>
     
     <!-- 批量导入节点模态框 -->
-    <div id="batchImportModal" class="modal">
-        <div class="modal-content">
+    <div id="batchImportModal" class="modal" aria-hidden="true">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="batchImportModal-title">
             <div class="modal-header">
-                <h2>批量导入节点</h2>
-                <span class="close" onclick="closeModal('batchImportModal')">&times;</span>
+                <h2 id="batchImportModal-title">批量导入节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 从机场订阅链接批量导入节点。可以选择将导入的节点归属到某个分组。</p>
                 </div>
                 <div class="form-group">
-                    <label>机场订阅链接</label>
+                    <label for="importUrl">机场订阅链接</label>
                     <input type="text" id="importUrl" placeholder="https://...">
                 </div>
                 <div class="form-group">
-                    <label>归属分组（可选）</label>
+                    <label for="importSubscription">归属分组（可选）</label>
                     <select id="importSubscription">
                         <option value="">不归属任何分组</option>
                     </select>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('batchImportModal')">取消</button>
-                <button class="btn btn-success" onclick="batchImportNodes()">开始导入</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-success" data-action="batchImportNodes">开始导入</button>
             </div>
         </div>
     </div>
     
     <!-- 添加用户模态框 -->
-    <div id="addUserModal" class="modal">
-        <div class="modal-content">
+    <div id="addUserModal" class="modal" aria-hidden="true">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="addUserModal-title">
             <div class="modal-header">
-                <h2>添加用户（分组）</h2>
-                <span class="close" onclick="closeModal('addUserModal')">&times;</span>
+                <h2 id="addUserModal-title">添加用户（分组）</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label>名称</label>
+                    <label for="userName">名称</label>
                     <input type="text" id="userName" placeholder="例如: 家人、朋友、客户A 等">
                 </div>
                 <div class="form-group">
-                    <label>备注（可选）</label>
+                    <label for="userRemark">备注（可选）</label>
                     <input type="text" id="userRemark" placeholder="添加备注说明">
                 </div>
                 <div class="form-group">
-                    <label>总流量限制 GB</label>
+                    <label for="userTrafficLimitGb">总流量限制 GB</label>
                     <input type="number" id="userTrafficLimitGb" min="0" step="0.1" value="0">
-                    <small style="color: #666;">0 表示不限；用于订阅客户端的总流量额度展示。</small>
+                    <small class="form-hint">0 表示不限；用于订阅客户端的总流量额度展示。</small>
                 </div>
-                <div class="info-box" style="margin-top: 15px;">
+                <div class="info-box info-box--top">
                     <small>💡 创建后会自动生成订阅链接，可为该用户分配专属节点。</small>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addUserModal')">取消</button>
-                <button class="btn btn-primary" onclick="addUser()">添加</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="addUser">添加</button>
             </div>
         </div>
     </div>
     
     <!-- 编辑用户模态框 -->
-    <div id="editUserModal" class="modal">
-        <div class="modal-content">
+    <div id="editUserModal" class="modal" aria-hidden="true">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="editUserModal-title">
             <div class="modal-header">
-                <h2>编辑用户</h2>
-                <span class="close" onclick="closeModal('editUserModal')">&times;</span>
+                <h2 id="editUserModal-title">编辑用户</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label>名称</label>
+                    <label for="editUserName">名称</label>
                     <input type="text" id="editUserName" placeholder="用户名称">
                 </div>
                 <div class="form-group">
-                    <label>备注</label>
+                    <label for="editUserRemark">备注</label>
                     <input type="text" id="editUserRemark" placeholder="备注说明">
                 </div>
                 <div class="form-group">
-                    <label>总流量限制 GB</label>
+                    <label for="editUserTrafficLimitGb">总流量限制 GB</label>
                     <input type="number" id="editUserTrafficLimitGb" min="0" step="0.1" value="0">
-                    <small style="color: #666;">0 表示不限。专属 3x-ui 客户端会按此总额停用，共享节点由对应代理后端计量。</small>
+                    <small class="form-hint">0 表示不限。专属 3x-ui 客户端会按此总额停用，共享节点由对应代理后端计量。</small>
                 </div>
                 <div class="form-group">
                     <label for="editUserCustomSlug">自定义订阅后缀（可选）</label>
-                    <input type="text" id="editUserCustomSlug" maxlength="100" placeholder="填写自定义后缀"
-                        oninput="document.getElementById('editUserCustomSlugEnabled').checked = Boolean(this.value.trim())">
+                    <input type="text" id="editUserCustomSlug" maxlength="100" placeholder="填写自定义后缀" data-input="syncCustomSlugEnabled">
                     <label>
                         <input type="checkbox" id="editUserCustomSlugEnabled">
                         使用自定义订阅链接
                     </label>
-                    <small style="color: #666;">启用后，复制按钮会使用此后缀。保存新的后缀会使原自定义地址失效。持有链接即可下载订阅，请避免使用容易猜到的后缀。</small>
+                    <small class="form-hint">启用后，复制按钮会使用此后缀。保存新的后缀会使原自定义地址失效。持有链接即可下载订阅，请避免使用容易猜到的后缀。</small>
                 </div>
                 <div class="form-group">
-                    <label>配置模板</label>
+                    <label for="editUserTemplate">配置模板</label>
                     <select id="editUserTemplate">
                         <option value="">使用默认模板</option>
                     </select>
-                    <small style="color: #666;">选择此用户使用的配置模板</small>
+                    <small class="form-hint">选择此用户使用的配置模板</small>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('editUserModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveUserEdit()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveUserEdit">保存</button>
             </div>
         </div>
     </div>
     
     <!-- 分配节点模态框 -->
-    <div id="assignSubscriptionsModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="assignSubscriptionsModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="assignSubscriptionsModal-title">
             <div class="modal-header">
-                <h2>管理订阅 - <span id="assignUserName"></span></h2>
-                <span class="close" onclick="closeModal('assignSubscriptionsModal')">&times;</span>
+                <h2 id="assignSubscriptionsModal-title">管理订阅 - <span id="assignUserName"></span></h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 选择要分配给该用户的订阅链接，所有订阅下的节点都会包含在用户的专属订阅中。</p>
                 </div>
                 <div class="node-selection" id="subscriptionSelection"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('assignSubscriptionsModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveUserSubscriptions()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveUserSubscriptions">保存</button>
             </div>
         </div>
     </div>
     
     <!-- 管理用户 3x-ui 节点模态框 -->
-    <div id="assignUserNodesModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="assignUserNodesModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="assignUserNodesModal-title">
             <div class="modal-header">
-                <h2>管理节点 - <span id="assignNodeUserName"></span></h2>
-                <span class="close" onclick="closeModal('assignUserNodesModal')">&times;</span>
+                <h2 id="assignUserNodesModal-title">管理节点 - <span id="assignNodeUserName"></span></h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p><strong>说明：</strong>这里会在 3x-ui 中为该用户创建客户端，并从 3x-ui 同步流量统计。每个入站会创建一个独立客户端，创建后自动进入该用户订阅。</p>
                 </div>
                 <div class="user-node-actions">
-                    <button class="btn btn-info btn-small" type="button" onclick="toggleUserNodeCreateForm(true, 'existing')">选择已有入站</button>
-                    <button class="btn btn-success btn-small" type="button" onclick="toggleUserNodeCreateForm(true, 'quick')">快捷新建入站</button>
-                    <button class="btn btn-secondary btn-small" type="button" onclick="refreshUserXuiClients()">同步流量</button>
+                    <button type="button" class="btn btn-info btn-small" data-action="toggleUserNodeCreateForm" data-args='[true, "existing"]'>选择已有入站</button>
+                    <button type="button" class="btn btn-success btn-small" data-action="toggleUserNodeCreateForm" data-args='[true, "quick"]'>快捷新建入站</button>
+                    <button type="button" class="btn btn-secondary btn-small" data-action="refreshUserXuiClients">同步流量</button>
                 </div>
-                <div class="user-node-create-form" id="userNodeCreateForm" style="display: none;">
-                    <div class="user-node-create-mode-tabs">
-                        <button class="active" type="button" data-user-node-create-mode="existing" onclick="showUserNodeCreateMode('existing')">选择已有入站</button>
-                        <button type="button" data-user-node-create-mode="quick" onclick="showUserNodeCreateMode('quick')">快捷新建入站</button>
+                <div class="user-node-create-form" id="userNodeCreateForm" hidden>
+                    <div class="user-node-create-mode-tabs" role="group" aria-label="创建方式">
+                        <button type="button" class="active" data-user-node-create-mode="existing" data-action="showUserNodeCreateMode" data-args='["existing"]'>选择已有入站</button>
+                        <button type="button" data-user-node-create-mode="quick" data-action="showUserNodeCreateMode" data-args='["quick"]'>快捷新建入站</button>
                     </div>
 
                     <div id="userNodeExistingCreateSection">
                         <div class="user-node-create-grid">
                             <div class="form-group">
-                                <label>3x-ui 后端</label>
-                                <select id="userXuiBackendSelect" onchange="loadUserXuiBackendInbounds()"></select>
+                                <label for="userXuiBackendSelect">3x-ui 后端</label>
+                                <select id="userXuiBackendSelect" data-change="loadUserXuiBackendInbounds"></select>
                             </div>
                             <div class="form-group">
-                                <label>入站总流量 GB</label>
+                                <label for="userNodeCreateLimitGb">入站总流量 GB</label>
                                 <input type="number" id="userNodeCreateLimitGb" min="0" step="0.1" placeholder="留空不修改">
                             </div>
                             <div class="form-group">
-                                <label>入站到期</label>
+                                <label for="userNodeCreateExpiry">入站到期</label>
                                 <input type="datetime-local" id="userNodeCreateExpiry">
                             </div>
                             <div class="form-group">
-                                <label>流量重置</label>
+                                <label for="userNodeCreateReset">流量重置</label>
                                 <select id="userNodeCreateReset">
                                     <option value="">不修改</option>
                                     <option value="0">从不</option>
@@ -605,11 +606,11 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>IP 限制</label>
+                                <label for="userXuiLimitIp">IP 限制</label>
                                 <input type="number" id="userXuiLimitIp" min="0" value="0">
                             </div>
                             <div class="form-group">
-                                <label>备注</label>
+                                <label for="userXuiComment">备注</label>
                                 <input type="text" id="userXuiComment" placeholder="可选">
                             </div>
                             <div class="form-group checkbox-group">
@@ -620,35 +621,35 @@
                             </div>
                         </div>
                         <div class="form-group">
-                            <label>选择入站</label>
-                            <div id="userXuiInboundSelection" class="user-node-selection user-xui-inbounds"></div>
+                            <span class="form-label" id="userXuiInboundSelectionLabel">选择入站</span>
+                            <div id="userXuiInboundSelection" role="group" aria-labelledby="userXuiInboundSelectionLabel" class="user-node-selection user-xui-inbounds"></div>
                         </div>
                         <div class="user-node-create-footer">
-                            <button class="btn btn-secondary btn-small" type="button" onclick="toggleUserNodeCreateForm(false)">收起</button>
-                            <button class="btn btn-primary btn-small" type="button" onclick="createNodeForCurrentUser()">创建并挂到用户</button>
+                            <button type="button" class="btn btn-secondary btn-small" data-action="toggleUserNodeCreateForm" data-args='[false]'>收起</button>
+                            <button type="button" class="btn btn-primary btn-small" data-action="createNodeForCurrentUser">创建并挂到用户</button>
                         </div>
                     </div>
 
-                    <div id="userNodeQuickCreateSection" style="display: none;">
+                    <div id="userNodeQuickCreateSection" hidden>
                         <div class="user-node-create-grid user-quick-create-grid">
                             <div class="form-group">
-                                <label>3x-ui 后端</label>
-                                <select id="userQuickXuiBackendSelect" onchange="handleUserQuickBackendChange()"></select>
+                                <label for="userQuickXuiBackendSelect">3x-ui 后端</label>
+                                <select id="userQuickXuiBackendSelect" data-change="handleUserQuickBackendChange"></select>
                             </div>
                             <div class="form-group">
-                                <label>节点名称</label>
-                                <input type="text" id="userQuickInboundName" placeholder="自动生成" oninput="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundName">节点名称</label>
+                                <input type="text" id="userQuickInboundName" placeholder="自动生成" data-input="syncUserQuickFieldsToEditor">
                             </div>
                             <div class="form-group">
-                                <label>端口</label>
+                                <label for="userQuickInboundPort">端口</label>
                                 <div class="xui-port-row">
-                                    <input type="number" id="userQuickInboundPort" min="1" max="65535" oninput="syncUserQuickFieldsToEditor()">
-                                    <button type="button" class="btn btn-secondary btn-small" onclick="randomizeUserQuickInboundPort()">随机</button>
+                                    <input type="number" id="userQuickInboundPort" min="1" max="65535" data-input="syncUserQuickFieldsToEditor">
+                                    <button type="button" class="btn btn-secondary btn-small" data-action="randomizeUserQuickInboundPort">随机</button>
                                 </div>
                             </div>
                             <div class="form-group">
-                                <label>协议</label>
-                                <select id="userQuickInboundProtocol" onchange="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundProtocol">协议</label>
+                                <select id="userQuickInboundProtocol" data-change="syncUserQuickFieldsToEditor">
                                     <option value="vless">VLESS</option>
                                     <option value="vmess">VMess</option>
                                     <option value="trojan">Trojan</option>
@@ -657,8 +658,8 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>传输</label>
-                                <select id="userQuickInboundNetwork" onchange="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundNetwork">传输</label>
+                                <select id="userQuickInboundNetwork" data-change="syncUserQuickFieldsToEditor">
                                     <option value="tcp">RAW</option>
                                     <option value="ws">WebSocket</option>
                                     <option value="grpc">gRPC</option>
@@ -667,8 +668,8 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>安全</label>
-                                <select id="userQuickInboundSecurity" onchange="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundSecurity">安全</label>
+                                <select id="userQuickInboundSecurity" data-change="syncUserQuickFieldsToEditor">
                                     <option value="none">无</option>
                                     <option value="tls">TLS</option>
                                     <option value="xtls">XTLS</option>
@@ -676,16 +677,16 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>入站总流量 GB</label>
-                                <input type="number" id="userQuickInboundTotalGb" min="0" step="0.1" value="0" oninput="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundTotalGb">入站总流量 GB</label>
+                                <input type="number" id="userQuickInboundTotalGb" min="0" step="0.1" value="0" data-input="syncUserQuickFieldsToEditor">
                             </div>
                             <div class="form-group">
-                                <label>入站到期</label>
-                                <input type="datetime-local" id="userQuickInboundExpiry" oninput="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundExpiry">入站到期</label>
+                                <input type="datetime-local" id="userQuickInboundExpiry" data-input="syncUserQuickFieldsToEditor">
                             </div>
                             <div class="form-group">
-                                <label>流量重置</label>
-                                <select id="userQuickInboundReset" onchange="syncUserQuickFieldsToEditor()">
+                                <label for="userQuickInboundReset">流量重置</label>
+                                <select id="userQuickInboundReset" data-change="syncUserQuickFieldsToEditor">
                                     <option value="0">从不</option>
                                     <option value="1">每日</option>
                                     <option value="2">每周</option>
@@ -693,11 +694,11 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>IP 限制</label>
+                                <label for="userQuickClientLimitIp">IP 限制</label>
                                 <input type="number" id="userQuickClientLimitIp" min="0" value="0">
                             </div>
                             <div class="form-group">
-                                <label>备注</label>
+                                <label for="userQuickClientComment">备注</label>
                                 <input type="text" id="userQuickClientComment" placeholder="可选">
                             </div>
                             <div class="form-group checkbox-group">
@@ -708,11 +709,11 @@
                             </div>
                         </div>
                         <div class="user-node-create-footer">
-                            <button class="btn btn-secondary btn-small" type="button" id="userQuickAdvancedToggle" onclick="toggleUserQuickFullConfig()">展开完整配置</button>
-                            <button class="btn btn-secondary btn-small" type="button" onclick="toggleUserNodeCreateForm(false)">收起</button>
-                            <button class="btn btn-primary btn-small" type="button" id="userQuickCreateBtn" onclick="createInboundForCurrentUser()">创建入站并挂到用户</button>
+                            <button type="button" class="btn btn-secondary btn-small" id="userQuickAdvancedToggle" data-action="toggleUserQuickFullConfig">展开完整配置</button>
+                            <button type="button" class="btn btn-secondary btn-small" data-action="toggleUserNodeCreateForm" data-args='[false]'>收起</button>
+                            <button type="button" class="btn btn-primary btn-small" id="userQuickCreateBtn" data-action="createInboundForCurrentUser">创建入站并挂到用户</button>
                         </div>
-                        <div id="userQuickAdvancedConfig" class="user-quick-advanced-config" style="display: none;">
+                        <div id="userQuickAdvancedConfig" class="user-quick-advanced-config" hidden>
                             <div id="userQuickXuiInboundEditorMount"></div>
                         </div>
                     </div>
@@ -720,101 +721,101 @@
                 <div class="user-node-selection" id="userNodeSelection"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('assignUserNodesModal')">关闭</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>关闭</button>
             </div>
         </div>
     </div>
     
     <!-- 管理订阅分组节点模态框 -->
-    <div id="manageSubscriptionNodesModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="manageSubscriptionNodesModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="manageSubscriptionNodesModal-title">
             <div class="modal-header">
-                <h2>管理节点 - <span id="manageSubscriptionName"></span></h2>
-                <span class="close" onclick="closeModal('manageSubscriptionNodesModal')">&times;</span>
+                <h2 id="manageSubscriptionNodesModal-title">管理节点 - <span id="manageSubscriptionName"></span></h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 选择要包含在此订阅分组中的节点。勾选后，节点会归属到此分组。</p>
                 </div>
                 <div class="node-selection" id="subscriptionNodeSelection"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('manageSubscriptionNodesModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveSubscriptionNodes()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveSubscriptionNodes">保存</button>
             </div>
         </div>
     </div>
     
     <!-- 添加模板模态框 -->
-    <div id="addTemplateModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="addTemplateModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="addTemplateModal-title">
             <div class="modal-header">
-                <h2>创建配置模板</h2>
-                <span class="close" onclick="closeModal('addTemplateModal')">&times;</span>
+                <h2 id="addTemplateModal-title">创建配置模板</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 在proxy-groups的proxies列表中使用 <code>PROXY_NODES</code> 作为占位符，系统会自动替换为实际节点。</p>
                 </div>
                 <div class="form-group">
-                    <label>模板名称</label>
+                    <label for="templateName">模板名称</label>
                     <input type="text" id="templateName" placeholder="例如: 负载均衡模板">
                 </div>
                 <div class="form-group">
-                    <label>模板描述</label>
+                    <label for="templateDescription">模板描述</label>
                     <input type="text" id="templateDescription" placeholder="例如: 自动选择最快节点，包含故障转移">
                 </div>
                 <div class="form-group">
-                    <label>YAML模板内容</label>
+                    <label for="templateContent">YAML模板内容</label>
                     <textarea id="templateContent" rows="15" placeholder="请输入Clash配置模板..."></textarea>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addTemplateModal')">取消</button>
-                <button class="btn btn-primary" onclick="addTemplate()">创建</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="addTemplate">创建</button>
             </div>
         </div>
     </div>
     
     <!-- 编辑模板模态框 -->
-    <div id="editTemplateModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="editTemplateModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="editTemplateModal-title">
             <div class="modal-header">
-                <h2>编辑配置模板</h2>
-                <span class="close" onclick="closeModal('editTemplateModal')">&times;</span>
+                <h2 id="editTemplateModal-title">编辑配置模板</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label>模板名称</label>
+                    <label for="editTemplateName">模板名称</label>
                     <input type="text" id="editTemplateName">
                 </div>
                 <div class="form-group">
-                    <label>模板描述</label>
+                    <label for="editTemplateDescription">模板描述</label>
                     <input type="text" id="editTemplateDescription">
                 </div>
                 <div class="form-group">
-                    <label>YAML模板内容</label>
+                    <label for="editTemplateContent">YAML模板内容</label>
                     <textarea id="editTemplateContent" rows="15"></textarea>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('editTemplateModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveTemplateEdit()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveTemplateEdit">保存</button>
             </div>
         </div>
     </div>
     
     <!-- 导入配置文件模态框 -->
-    <div id="importTemplateModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="importTemplateModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="importTemplateModal-title">
             <div class="modal-header">
-                <h2>导入配置文件</h2>
-                <span class="close" onclick="closeModal('importTemplateModal')">&times;</span>
+                <h2 id="importTemplateModal-title">导入配置文件</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 <strong>导入说明：</strong></p>
-                    <ul style="margin: 5px 0 0 20px;">
+                    <ul class="info-list">
                         <li>上传现有的 Clash YAML 配置文件</li>
                         <li>系统会自动提取 proxy-groups 和 rules</li>
                         <li>所有实际节点会被替换为 <code>PROXY_NODES</code> 占位符</li>
@@ -822,65 +823,65 @@
                     </ul>
                 </div>
                 <div class="form-group">
-                    <label>模板名称</label>
+                    <label for="importTemplateName">模板名称</label>
                     <input type="text" id="importTemplateName" placeholder="例如: 我的负载均衡配置">
                 </div>
                 <div class="form-group">
-                    <label>模板描述</label>
+                    <label for="importTemplateDescription">模板描述</label>
                     <input type="text" id="importTemplateDescription" placeholder="例如: 从机场配置导入的负载均衡模板">
                 </div>
                 <div class="form-group">
-                    <label>选择配置文件</label>
-                    <input type="file" id="importTemplateFile" accept=".yaml,.yml" onchange="handleTemplateFileSelect(event)">
+                    <label for="importTemplateFile">选择配置文件</label>
+                    <input type="file" id="importTemplateFile" accept=".yaml,.yml" data-change="handleTemplateFileSelect">
                 </div>
-                <div class="form-group" id="importPreviewContainer" style="display: none;">
-                    <label>文件预览（前50行）</label>
-                    <textarea id="importTemplatePreview" rows="10" readonly style="background: #f5f5f5;"></textarea>
+                <div class="form-group" id="importPreviewContainer" hidden>
+                    <label for="importTemplatePreview">文件预览（前50行）</label>
+                    <textarea id="importTemplatePreview" rows="10" readonly class="input-readonly"></textarea>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('importTemplateModal')">取消</button>
-                <button class="btn btn-primary" onclick="importTemplateFromFile()" id="importTemplateBtn" disabled>导入</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="importTemplateFromFile" id="importTemplateBtn" disabled>导入</button>
             </div>
         </div>
     </div>
     
     <!-- 编辑节点模态框 -->
-    <div id="editNodeModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="editNodeModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="editNodeModal-title">
             <div class="modal-header">
-                <h2>编辑节点</h2>
-                <span class="close" onclick="closeModal('editNodeModal')">&times;</span>
+                <h2 id="editNodeModal-title">编辑节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label>节点名称</label>
+                    <label for="editNodeName">节点名称</label>
                     <input type="text" id="editNodeName">
                 </div>
                 <div class="form-group">
-                    <label>协议类型</label>
-                    <input type="text" id="editNodeProtocol" readonly style="background: #f5f5f5;">
+                    <label for="editNodeProtocol">协议类型</label>
+                    <input type="text" id="editNodeProtocol" readonly class="input-readonly">
                 </div>
                 <div id="editNodeConfigFields"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('editNodeModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveNodeEdit()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveNodeEdit">保存</button>
             </div>
         </div>
     </div>
     
     <!-- 创建链式节点模态框 -->
-    <div id="createRelayModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="createRelayModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="createRelayModal-title">
             <div class="modal-header">
-                <h2>批量创建链式代理节点</h2>
-                <span class="close" onclick="closeModal('createRelayModal')">&times;</span>
+                <h2 id="createRelayModal-title">批量创建链式代理节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 <strong>批量创建说明：</strong></p>
-                    <ul style="margin: 5px 0 0 20px;">
+                    <ul class="info-list">
                         <li>选择前置节点（入口）和后置节点（出口）</li>
                         <li>系统会自动生成所有组合：前置 → 后置</li>
                         <li>例如：2个前置 × 3个后置 = 6个链式节点</li>
@@ -888,83 +889,83 @@
                 </div>
                 
                 <div class="form-group">
-                    <label>命名模板（可选）</label>
+                    <label for="relayNodeNameTemplate">命名模板（可选）</label>
                     <input type="text" id="relayNodeNameTemplate" placeholder="例如: 链式 或留空使用 [前置]-[后置]">
-                    <small style="color: #666;">使用 [前置] 和 [后置] 作为占位符，例如：[前置]→[后置]</small>
+                    <small class="form-hint">使用 [前置] 和 [后置] 作为占位符，例如：[前置]→[后置]</small>
                 </div>
                 
                 <div class="form-group">
-                    <label>所属分组（可选）</label>
+                    <label for="relayNodeSubscription">所属分组（可选）</label>
                     <select id="relayNodeSubscription">
                         <option value="">不归属任何分组</option>
                     </select>
                 </div>
                 
                 <div class="form-group">
-                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                        <input type="checkbox" id="relayEnableUdp" style="width: auto;">
+                    <label class="checkbox-inline-label">
+                        <input type="checkbox" id="relayEnableUdp">
                         <span>启用 UDP 支持</span>
                     </label>
-                    <small style="color: #666;">⚠️ UDP可能影响稳定性，建议仅在需要时启用（如游戏、视频通话等）</small>
+                    <small class="form-hint">⚠️ UDP可能影响稳定性，建议仅在需要时启用（如游戏、视频通话等）</small>
                 </div>
                 
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px;">
+                <div class="relay-columns">
                     <!-- 前置节点选择 -->
                     <div class="form-group">
-                        <label style="display: flex; justify-content: space-between; align-items: center;">
-                            <span>🔵 前置节点（入口）</span>
-                            <button type="button" class="btn btn-secondary btn-small" onclick="toggleAllFrontNodes()">全选/取消</button>
-                        </label>
-                        <div id="relayFrontNodes" style="border: 1px solid #ddd; border-radius: 4px; padding: 10px; max-height: 400px; overflow-y: auto; background: #f9f9f9;">
+                        <div class="form-label-row">
+                            <span id="relayFrontNodesLabel">🔵 前置节点（入口）</span>
+                            <button type="button" class="btn btn-secondary btn-small" data-action="toggleAllFrontNodes">全选/取消</button>
+                        </div>
+                        <div id="relayFrontNodes" class="relay-node-list" role="group" aria-labelledby="relayFrontNodesLabel">
                             <!-- 前置节点列表 -->
                         </div>
-                        <small style="color: #666; margin-top: 5px; display: block;">已选: <span id="frontNodeCount">0</span> 个</small>
+                        <small class="form-hint form-hint--block">已选: <span id="frontNodeCount">0</span> 个</small>
                     </div>
                     
                     <!-- 后置节点选择 -->
                     <div class="form-group">
-                        <label style="display: flex; justify-content: space-between; align-items: center;">
-                            <span>🟢 后置节点（出口）</span>
-                            <button type="button" class="btn btn-secondary btn-small" onclick="toggleAllBackNodes()">全选/取消</button>
-                        </label>
-                        <div id="relayBackNodes" style="border: 1px solid #ddd; border-radius: 4px; padding: 10px; max-height: 400px; overflow-y: auto; background: #f9f9f9;">
+                        <div class="form-label-row">
+                            <span id="relayBackNodesLabel">🟢 后置节点（出口）</span>
+                            <button type="button" class="btn btn-secondary btn-small" data-action="toggleAllBackNodes">全选/取消</button>
+                        </div>
+                        <div id="relayBackNodes" class="relay-node-list" role="group" aria-labelledby="relayBackNodesLabel">
                             <!-- 后置节点列表 -->
                         </div>
-                        <small style="color: #666; margin-top: 5px; display: block;">已选: <span id="backNodeCount">0</span> 个</small>
+                        <small class="form-hint form-hint--block">已选: <span id="backNodeCount">0</span> 个</small>
                     </div>
                 </div>
                 
-                <div class="info-box" style="margin-top: 15px;">
-                    <p style="margin: 0; font-weight: bold;">
-                        📊 将生成 <span id="relayGenerateCount" style="font-size: 18px;">0</span> 个链式节点
+                <div class="info-box info-box--top">
+                    <p class="relay-summary" aria-live="polite">
+                        📊 将生成 <span id="relayGenerateCount" class="relay-summary-count">0</span> 个链式节点
                     </p>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('createRelayModal')">取消</button>
-                <button class="btn btn-primary" onclick="batchCreateRelayNodes()">批量生成</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="batchCreateRelayNodes">批量生成</button>
             </div>
         </div>
     </div>
     
     <!-- 手动创建节点模态框 -->
-    <div id="manualCreateNodeModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="manualCreateNodeModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="manualCreateNodeModal-title">
             <div class="modal-header">
-                <h2>手动创建节点</h2>
-                <span class="close" onclick="closeModal('manualCreateNodeModal')">&times;</span>
+                <h2 id="manualCreateNodeModal-title">手动创建节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
-                <div class="info-box" style="margin-bottom: 15px;">
+                <div class="info-box info-box--spaced">
                     <p>💡 手动创建节点无需分享链接，直接填写节点信息即可。</p>
                 </div>
                 <div class="form-group">
-                    <label>节点名称</label>
+                    <label for="manualNodeName">节点名称</label>
                     <input type="text" id="manualNodeName" placeholder="例如: 香港节点-01">
                 </div>
                 <div class="form-group">
-                    <label>协议类型</label>
-                    <select id="manualNodeProtocol" onchange="updateManualNodeFields()">
+                    <label for="manualNodeProtocol">协议类型</label>
+                    <select id="manualNodeProtocol" data-change="updateManualNodeFields">
                         <option value="">请选择协议</option>
                         <option value="ss">Shadowsocks (SS)</option>
                         <option value="ssr">ShadowsocksR (SSR)</option>
@@ -979,68 +980,68 @@
                 </div>
                 <div id="manualNodeConfigFields"></div>
                 <div class="form-group" id="manualNodeSubscriptionGroup">
-                    <label>所属分组（可选）</label>
+                    <label for="manualNodeSubscription">所属分组（可选）</label>
                     <select id="manualNodeSubscription">
                         <option value="">不归属任何分组</option>
                     </select>
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('manualCreateNodeModal')">取消</button>
-                <button class="btn btn-primary" onclick="createManualNode()">创建</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="createManualNode">创建</button>
             </div>
         </div>
     </div>
 
     <!-- 3x-ui 后端配置模态框 -->
-    <div id="xuiBackendModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="xuiBackendModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="xuiBackendModalTitle">
             <div class="modal-header">
                 <h2 id="xuiBackendModalTitle">新增 3x-ui 后端</h2>
-                <span class="close" onclick="closeModal('xuiBackendModal')">&times;</span>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="xui-two-columns">
                     <div class="form-group">
-                        <label>后端名称</label>
+                        <label for="xuiBackendName">后端名称</label>
                         <input type="text" id="xuiBackendName" placeholder="例如: 阿里云香港、rfc香港">
                     </div>
                     <div class="form-group">
-                        <label>超时秒数</label>
+                        <label for="xuiTimeout">超时秒数</label>
                         <input type="number" id="xuiTimeout" min="3" max="60" value="15">
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>3x-ui 面板地址</label>
+                    <label for="xuiBaseUrl">3x-ui 面板地址</label>
                     <input type="url" id="xuiBaseUrl" placeholder="例如: https://example.com:2053">
-                    <small style="color: #666;">如使用自定义访问路径，请把路径一并填入。</small>
+                    <small class="form-hint">如使用自定义访问路径，请把路径一并填入。</small>
                 </div>
                 <div class="form-group">
-                    <label>订阅连接地址</label>
+                    <label for="xuiPublicHost">订阅连接地址</label>
                     <input type="text" id="xuiPublicHost" placeholder="例如: node.example.com">
-                    <small style="color: #666;">客户端订阅里使用的节点域名或 IP；留空时从面板地址自动提取。</small>
+                    <small class="form-hint">客户端订阅里使用的节点域名或 IP；留空时从面板地址自动提取。</small>
                 </div>
                 <div class="form-group">
-                    <label>认证方式</label>
-                    <select id="xuiAuthMode" onchange="toggleXuiAuthFields()">
+                    <label for="xuiAuthMode">认证方式</label>
+                    <select id="xuiAuthMode" data-change="toggleXuiAuthFields">
                         <option value="token">API Token</option>
                         <option value="password">用户名密码</option>
                     </select>
                 </div>
                 <div id="xuiTokenFields">
                     <div class="form-group">
-                        <label>API Token</label>
+                        <label for="xuiApiToken">API Token</label>
                         <input type="password" id="xuiApiToken" placeholder="编辑时留空则保留已保存 Token">
                     </div>
                 </div>
-                <div id="xuiPasswordFields" style="display: none;">
+                <div id="xuiPasswordFields" hidden>
                     <div class="xui-two-columns">
                         <div class="form-group">
-                            <label>用户名</label>
+                            <label for="xuiUsername">用户名</label>
                             <input type="text" id="xuiUsername" placeholder="3x-ui 管理员用户名">
                         </div>
                         <div class="form-group">
-                            <label>密码</label>
+                            <label for="xuiPassword">密码</label>
                             <input type="password" id="xuiPassword" placeholder="编辑时留空则保留已保存密码">
                         </div>
                     </div>
@@ -1050,93 +1051,93 @@
                         <input type="checkbox" id="xuiVerifySsl" checked>
                         验证 HTTPS 证书（自签证书请关闭）
                     </label>
-                    <small style="color: #666;">关闭后会跳过 TLS 证书校验，适用于自签证书或内网面板。</small>
+                    <small class="form-hint">关闭后会跳过 TLS 证书校验，适用于自签证书或内网面板。</small>
                 </div>
                 <div id="xuiBackendTestHint" class="xui-test-hint">请先填写信息并测试连接。</div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('xuiBackendModal')">取消</button>
-                <button class="btn btn-info" onclick="testXuiBackendDraft()">测试连接</button>
-                <button class="btn btn-primary" id="xuiBackendConfirmBtn" onclick="confirmXuiBackend()" disabled>确认保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-info" data-action="testXuiBackendDraft">测试连接</button>
+                <button type="button" class="btn btn-primary" id="xuiBackendConfirmBtn" data-action="confirmXuiBackend" disabled>确认保存</button>
             </div>
         </div>
     </div>
 
     <!-- 3x-ui 新建入站节点模态框 -->
-    <div id="addXuiInboundModal" class="modal">
-        <div class="modal-content modal-large modal-xui-inbound">
+    <div id="addXuiInboundModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large modal-xui-inbound" role="dialog" aria-modal="true" aria-labelledby="addXuiInboundModal-title">
             <div class="modal-header">
-                <h2>新建 3x-ui 入站节点</h2>
-                <span class="close" onclick="closeModal('addXuiInboundModal')">&times;</span>
+                <h2 id="addXuiInboundModal-title">新建 3x-ui 入站节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div id="xuiInboundEditorMount"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addXuiInboundModal')">取消</button>
-                <button class="btn btn-primary" onclick="createXuiInbound()">创建</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="createXuiInbound">创建</button>
             </div>
         </div>
     </div>
 
     <!-- 3x-ui 编辑入站节点模态框 -->
-    <div id="editXuiInboundModal" class="modal">
-        <div class="modal-content modal-large modal-xui-inbound">
+    <div id="editXuiInboundModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large modal-xui-inbound" role="dialog" aria-modal="true" aria-labelledby="editXuiInboundModal-title">
             <div class="modal-header">
-                <h2>编辑 3x-ui 入站节点</h2>
-                <span class="close" onclick="closeModal('editXuiInboundModal')">&times;</span>
+                <h2 id="editXuiInboundModal-title">编辑 3x-ui 入站节点</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div id="editXuiInboundEditorMount"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('editXuiInboundModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveXuiInboundEdit()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveXuiInboundEdit">保存</button>
             </div>
         </div>
     </div>
 
     <!-- 3x-ui 新建客户端模态框 -->
-    <div id="addXuiClientModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="addXuiClientModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="addXuiClientModal-title">
             <div class="modal-header">
-                <h2>新建 3x-ui 客户端</h2>
-                <span class="close" onclick="closeModal('addXuiClientModal')">&times;</span>
+                <h2 id="addXuiClientModal-title">新建 3x-ui 客户端</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div id="xuiClientNodeHint" class="xui-client-node-hint">请先从某个入站节点新增客户端。</div>
                 <div class="xui-two-columns">
                     <div class="form-group">
-                        <label>Email / 唯一标识</label>
+                        <label for="xuiClientEmail">Email / 唯一标识</label>
                         <input type="text" id="xuiClientEmail" placeholder="例如: alice@example.com">
                     </div>
                     <div class="form-group">
-                        <label>订阅 ID（可选）</label>
+                        <label for="xuiClientSubId">订阅 ID（可选）</label>
                         <input type="text" id="xuiClientSubId" placeholder="留空由 3x-ui 生成">
                     </div>
                     <div class="form-group">
-                        <label>流量上限 GB</label>
+                        <label for="xuiClientTotalGb">流量上限 GB</label>
                         <input type="number" id="xuiClientTotalGb" min="0" step="0.1" value="0">
-                        <small style="color: #666;">0 表示不限流量。</small>
+                        <small class="form-hint">0 表示不限流量。</small>
                     </div>
                     <div class="form-group">
-                        <label>有效天数</label>
+                        <label for="xuiClientExpiryDays">有效天数</label>
                         <input type="number" id="xuiClientExpiryDays" min="0" value="0">
-                        <small style="color: #666;">0 表示永不过期。</small>
+                        <small class="form-hint">0 表示永不过期。</small>
                     </div>
                     <div class="form-group">
-                        <label>IP 限制</label>
+                        <label for="xuiClientLimitIp">IP 限制</label>
                         <input type="number" id="xuiClientLimitIp" min="0" value="0">
                     </div>
                     <div class="form-group">
-                        <label>备注</label>
+                        <label for="xuiClientComment">备注</label>
                         <input type="text" id="xuiClientComment" placeholder="可选">
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>挂载到入站节点</label>
-                    <select id="xuiClientInboundIds" multiple size="6"></select>
-                    <small style="color: #666;">按住 Ctrl / Cmd 可多选。</small>
+                    <label for="xuiClientInboundIds">挂载到入站节点</label>
+                    <select id="xuiClientInboundIds" multiple size="6" aria-describedby="xuiClientInboundIdsHint"></select>
+                    <small class="form-hint" id="xuiClientInboundIdsHint">按住 Ctrl / Cmd 可多选。</small>
                 </div>
                 <div class="form-group checkbox-group">
                     <label>
@@ -1146,18 +1147,18 @@
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('addXuiClientModal')">取消</button>
-                <button class="btn btn-primary" onclick="createXuiClient()">创建</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="createXuiClient">创建</button>
             </div>
         </div>
     </div>
 
     <!-- 3x-ui 编辑客户端模态框 -->
-    <div id="editXuiClientModal" class="modal">
-        <div class="modal-content modal-large">
+    <div id="editXuiClientModal" class="modal" aria-hidden="true">
+        <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="editXuiClientModal-title">
             <div class="modal-header">
-                <h2>编辑 3x-ui 客户端</h2>
-                <span class="close" onclick="closeModal('editXuiClientModal')">&times;</span>
+                <h2 id="editXuiClientModal-title">编辑 3x-ui 客户端</h2>
+                <button type="button" class="close" data-modal-close aria-label="关闭">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="info-box xui-client-title">
@@ -1166,24 +1167,24 @@
                 </div>
                 <div class="xui-two-columns">
                     <div class="form-group">
-                        <label>流量上限 GB</label>
+                        <label for="editXuiClientTotalGb">流量上限 GB</label>
                         <input type="number" id="editXuiClientTotalGb" min="0" step="0.1">
                     </div>
                     <div class="form-group">
-                        <label>从现在起有效天数</label>
+                        <label for="editXuiClientExpiryDays">从现在起有效天数</label>
                         <input type="number" id="editXuiClientExpiryDays" min="0">
                     </div>
                     <div class="form-group">
-                        <label>IP 限制</label>
+                        <label for="editXuiClientLimitIp">IP 限制</label>
                         <input type="number" id="editXuiClientLimitIp" min="0">
                     </div>
                     <div class="form-group">
-                        <label>备注</label>
+                        <label for="editXuiClientComment">备注</label>
                         <input type="text" id="editXuiClientComment">
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>挂载到入站节点</label>
+                    <label for="editXuiClientInboundIds">挂载到入站节点</label>
                     <select id="editXuiClientInboundIds" multiple size="6"></select>
                 </div>
                 <div class="form-group checkbox-group">
@@ -1194,15 +1195,19 @@
                 </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModal('editXuiClientModal')">取消</button>
-                <button class="btn btn-primary" onclick="saveXuiClientEdit()">保存</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveXuiClientEdit">保存</button>
             </div>
         </div>
     </div>
     
-    <script src="{{ url_for('static', filename='js/dashboard.js') }}?v=custom-subscription-links-3"></script>
-    <script src="{{ url_for('static', filename='js/vendor/lucide.min.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/node-country.js') }}?v=20260928-2"></script>
-    <script src="{{ url_for('static', filename='js/dashboard-presentation.js') }}?v=20260928-2"></script>
+    <script src="{{ url_for('static', filename='js/core.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/ui.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/renderers.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/node-sort.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/node-country.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/vendor/lucide.min.js') }}?v=20261118"></script>
+    <script src="{{ url_for('static', filename='js/dashboard-presentation.js') }}?v=20261118"></script>
 </body>
 </html>
