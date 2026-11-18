@@ -13,10 +13,21 @@ import json
 db = SQLAlchemy()
 
 
+SQLITE_BUSY_TIMEOUT_MS = 15000
+
+
 @event.listens_for(Engine, 'connect')
 def enable_sqlite_foreign_keys(connection, _):
+    """每个 SQLite 连接：开启外键、WAL 日志与忙等待，降低 "database is locked" 概率。"""
     if isinstance(connection, SQLiteConnection):
         connection.execute('PRAGMA foreign_keys = ON')
+        connection.execute(f'PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}')
+        try:
+            connection.execute('PRAGMA journal_mode = WAL')
+        except Exception:
+            # 只读/特殊文件系统上可能无法切换 WAL，保持默认日志模式即可。
+            pass
+        connection.execute('PRAGMA synchronous = NORMAL')
 
 # 用户与订阅的多对多关联表
 user_subscription = db.Table('user_subscription',
@@ -44,7 +55,10 @@ class Admin(db.Model):
     
     def set_password(self, password):
         """设置密码"""
-        self.password_hash = generate_password_hash(password)
+        try:
+            self.password_hash = generate_password_hash(password)
+        except (AttributeError, ValueError):  # 部分 Python 构建缺少 hashlib.scrypt
+            self.password_hash = generate_password_hash(password, method='pbkdf2:sha256:600000')
     
     def check_password(self, password):
         """验证密码"""
@@ -76,6 +90,7 @@ class Subscription(db.Model):
     subscription_token = db.Column(db.String(64), unique=True, nullable=False)  # 订阅令牌
     custom_slug = db.Column(db.String(100), unique=True, nullable=True)  # 自定义后缀
     legacy_slug_enabled = db.Column(db.Boolean, default=False, nullable=False)
+    enabled = db.Column(db.Boolean, default=True, nullable=False)  # 停用后分组订阅链接返回 404
     template_id = db.Column(db.Integer, db.ForeignKey('templates.id'), nullable=True)  # 使用的模板
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
@@ -148,6 +163,8 @@ class UserXuiClient(db.Model):
     limit_ip = db.Column(db.Integer, default=0)
     enabled = db.Column(db.Boolean, default=True)
     online = db.Column(db.Boolean, default=False)
+    # ClashShare 期望但尚未成功下发到 3x-ui 的启用状态；下发成功后清空为 NULL，
+    # 之后以面板实际状态为准（面板里手动禁用不会被自动重新启用）。
     desired_enabled = db.Column(db.Boolean, nullable=True)
     traffic_up = db.Column(db.BigInteger, default=0)
     traffic_down = db.Column(db.BigInteger, default=0)
@@ -158,8 +175,11 @@ class UserXuiClient(db.Model):
     subscription_port = db.Column(db.Integer, default=0)
     raw_client = db.Column(db.Text)
     raw_inbound = db.Column(db.Text)
-    last_sync_at = db.Column(db.DateTime)
-    last_error = db.Column(db.Text)
+    # 流量账本：上次同步看到的远端累计上/下行，用于计算增量计入 User.traffic_used。
+    last_seen_up = db.Column(db.BigInteger, default=0)
+    last_seen_down = db.Column(db.BigInteger, default=0)
+    last_sync_at = db.Column(db.DateTime)  # 最近一次成功从 3x-ui 同步的时间
+    last_error = db.Column(db.Text)  # 最近一次同步失败/状态漂移说明；成功同步后清空
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -181,7 +201,7 @@ class User(db.Model):
     template_id = db.Column(db.Integer, db.ForeignKey('templates.id'), nullable=True)  # 使用的模板
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     traffic_limit = db.Column(db.BigInteger, default=0)  # 用户总流量限制，0 表示不限
-    traffic_used = db.Column(db.BigInteger, default=0)  # 预留给后续流量统计
+    traffic_used = db.Column(db.BigInteger, default=0)  # 累计流量账本（3x-ui 增量 + 直连节点手工用量）
     
     # 多对多关系：用户可以使用多个订阅，订阅也可以被多个用户使用
     subscriptions = db.relationship('Subscription', secondary=user_subscription, back_populates='users')
