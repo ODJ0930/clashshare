@@ -1,41 +1,47 @@
-// 全局变量
-let currentUserId = null;
-let currentEditUserId = null;
-let currentSubscriptionId = null;
-let currentEditTemplateId = null;
-let currentEditNodeId = null;
-let currentEditNodeProtocol = null;
-let allNodes = [];
-let allSubscriptions = [];
-let allTemplates = [];
-let selectedRelayNodes = [];
-let currentUserNodeUsername = '';
-let userNodeCreateMode = 'existing';
-let userQuickAdvancedOpen = false;
-let userQuickAutoPort = 0;
-let expandedUserNodeRows = new Set();
-let xuiSettings = null;
-let xuiBackends = [];
-let currentXuiBackendId = null;
-let xuiBackendStatuses = {};
-let xuiBackendModalMode = 'create';
-let xuiEditingBackendId = null;
-let xuiBackendDraftTested = false;
-let xuiInbounds = [];
-let xuiInboundGroups = {};
-let xuiExpandedInboundBackends = new Set();
-let xuiClients = [];
-let xuiClientGroups = {};
-let currentUserXuiState = { clients: [], backends: [], inbounds: [], selectedBackendId: null };
-let currentXuiEditInboundId = null;
-let currentXuiEditInboundBackendId = null;
-let currentXuiEditClientEmail = null;
-let currentXuiEditClientBackendId = null;
-const XUI_STATUS_REFRESH_MS = 2000;
-let xuiStatusRefreshTimer = null;
-let xuiStatusRefreshInFlight = false;
-let xuiLastStatusRefreshAt = null;
-let xuiInboundEditorStates = {};
+/*
+ * ClashShare 管理面板业务逻辑。
+ * 依赖：core.js（ClashShareCore）、ui.js（ClashShareUI）、renderers.js、node-sort.js。
+ * 所有交互通过 data-action / data-change / data-input 事件委托注册，不暴露全局函数。
+ */
+(function () {
+'use strict';
+
+const {
+    escapeHtml, act, onChange, createSequencer, createRefresher, createPoller, isAbortError
+} = window.ClashShareCore;
+const {
+    api, setVisible, linkLabels, setHtmlPreservingFocus, notify, warn, reportError, showResponseWarning,
+    openModal, closeModal, markModalClean, confirmDialog, promptDialog, registerActions, tableState, containerState, copyText
+} = window.ClashShareUI;
+const R = window.ClashShareRenderers;
+const { formatBytes, truncateUrl } = R;
+const esc = escapeHtml;
+const $ = id => document.getElementById(id);
+
+// ============ 状态（按领域分组） ============
+
+const subState = { items: [], loaded: false, manageId: null };
+const nodeState = {
+    items: [], loaded: false, orderSaving: false, reloadPending: false,
+    editId: null, editProtocol: null, sortable: null
+};
+const userState = {
+    items: [], loaded: false, currentId: null, currentName: '', editId: null,
+    expanded: new Set(), createMode: 'existing', quickAdvancedOpen: false, quickAutoPort: 0,
+    xui: { clients: [], backends: [], inbounds: [], selectedBackendId: null }
+};
+const templateState = { items: [], loaded: false, editId: null, importContent: '' };
+const xuiState = {
+    backends: [], loaded: false, currentBackendId: null, statuses: {},
+    inboundGroups: {}, clientGroups: {}, expanded: new Set(), editors: {},
+    modalMode: 'create', editingBackendId: null, draftTested: false, statusInFlight: null,
+    editInboundId: null, editInboundBackendId: null, editClientEmail: null, editClientBackendId: null
+};
+
+const seq = createSequencer();
+const XUI_STATUS_REFRESH_MS = 15000;
+
+// ============ 3x-ui 入站编辑器常量 ============
 
 const XUI_INBOUND_PROTOCOL_OPTIONS = [
     { value: 'vless', label: 'VLESS' },
@@ -103,1011 +109,747 @@ const USER_QUICK_INBOUND_PREFIX = 'userQuick';
 const USER_XUI_SUBSCRIPTION_PROTOCOLS = new Set(['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2']);
 const USER_XUI_SUBSCRIPTION_NETWORKS = new Set(['tcp', 'ws', 'grpc', 'httpupgrade', 'xhttp']);
 
-// 页面加载时初始化
-document.addEventListener('DOMContentLoaded', () => {
-    removeXuiBackendToolbar();
-    initTabNavigation();
-    loadStats();
-    loadSubscriptions();
-    loadNodes();
-    loadUsers();
-    loadTemplates();
-    loadAdminProfile();
-    loadRelayNodes();
-    bindXuiBackendDraftDirtyHandlers();
-    loadXuiDashboard();
-    syncXuiStatusAutoRefresh();
-    document.addEventListener('visibilitychange', syncXuiStatusAutoRefresh);
-});
 
-function initTabNavigation() {
-    const navItems = document.querySelectorAll('.nav-item');
-    
-    navItems.forEach(item => {
-        item.addEventListener('click', (e) => {
-            e.preventDefault();
-            
-            // 更新导航高亮
-            navItems.forEach(nav => nav.classList.remove('active'));
-            item.classList.add('active');
-            
-            // 显示对应内容
-            const tabName = item.dataset.tab;
-            document.querySelectorAll('.tab-content').forEach(tab => {
-                tab.classList.remove('active');
+// ============ 通用工具 ============
+
+function tbodyOf(tableId) {
+    return document.querySelector(`#${tableId} tbody`);
+}
+
+/** 渲染列表行；为空时显示空状态（不依赖 CSS 的 tbody:empty）。 */
+function renderRows(tbody, items, rowRenderer, { colspan, empty }) {
+    if (!tbody) return;
+    tbody.closest('table')?.removeAttribute('aria-busy');
+    if (!items.length) {
+        tableState(tbody, 'empty', { colspan, message: empty });
+        return;
+    }
+    tbody.innerHTML = items.map(item => rowRenderer(item)).join('');
+}
+
+/**
+ * 加载列表资源：首次加载显示加载中，失败时显示带“重试”的错误状态；
+ * 已有数据时刷新失败只提示，不清空列表。请求按资源键排序，迟到的响应会被丢弃。
+ */
+async function loadResource({ key, url, state, tbody, colspan, apply }) {
+    const ticket = seq.start(key);
+    if (!state.loaded && tbody) tableState(tbody, 'loading', { colspan });
+    try {
+        const data = await api(url, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        state.loaded = true;
+        await apply(data, ticket);
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        if (!state.loaded && tbody) {
+            tableState(tbody, 'error', {
+                colspan, message: `加载失败：${error.message}`, retry: () => refresh([key])
             });
-            document.getElementById(`${tabName}-tab`).classList.add('active');
+        } else {
+            reportError(error, '刷新失败');
+        }
+    }
+}
 
-            if (tabName === 'xui') {
-                loadXuiDashboard();
-            }
-            syncXuiStatusAutoRefresh();
+function fillSubscriptionSelect(selectId) {
+    const select = $(selectId);
+    if (!select) return;
+    select.replaceChildren(new Option('不归属任何分组', ''));
+    subState.items.forEach(sub => select.add(new Option(sub.name, sub.id)));
+}
+
+function setSessionUsername(username) {
+    document.querySelectorAll('[data-session-username]').forEach(node => { node.textContent = username; });
+}
+
+/** 删除失败（如远端客户端无法删除）时，询问是否仅删除本地记录并以 force=1 重试。 */
+async function deleteWithForceFallback(url, label) {
+    try {
+        showResponseWarning(await api(url, { method: 'DELETE' }));
+        return true;
+    } catch (error) {
+        if (isAbortError(error) || ['unauthorized', 'csrf', 'network'].includes(error.code)) throw error;
+        const forceLocal = await confirmDialog({
+            title: `${label}失败`,
+            message: `${error.message}\n\n如果远端 3x-ui 客户端已不存在或无法连接，可以仅删除本系统中的本地记录。`,
+            confirmText: '仅删除本地记录',
+            cancelText: '取消',
+            danger: true
         });
+        if (!forceLocal) return false;
+        const separator = url.includes('?') ? '&' : '?';
+        showResponseWarning(await api(`${url}${separator}force=1`, { method: 'DELETE' }));
+        return true;
+    }
+}
+
+// ============ 标签页与刷新协调 ============
+
+const TAB_IDS = Array.from(document.querySelectorAll('.nav-item[data-tab]')).map(item => item.dataset.tab);
+
+function tabFromHash() {
+    let name = '';
+    try {
+        name = decodeURIComponent(location.hash.replace(/^#/, ''));
+    } catch (error) {
+        name = '';
+    }
+    return TAB_IDS.includes(name) ? name : 'overview';
+}
+
+function activateTab(tabName) {
+    let label = '';
+    document.querySelectorAll('.nav-item[data-tab]').forEach(item => {
+        const active = item.dataset.tab === tabName;
+        item.classList.toggle('active', active);
+        if (active) {
+            item.setAttribute('aria-current', 'page');
+            label = (item.querySelector(':scope > span:not(.icon)')?.textContent || item.textContent).trim();
+        } else {
+            item.removeAttribute('aria-current');
+        }
     });
+    document.querySelectorAll('.tab-content').forEach(tab => {
+        tab.classList.toggle('active', tab.id === `${tabName}-tab`);
+    });
+    const breadcrumb = $('breadcrumbCurrent');
+    if (breadcrumb) breadcrumb.textContent = label;
+    document.title = `${label || '管理面板'} - Clash 订阅管理系统`;
+    if (tabName === 'xui') loadXuiDashboard().catch(reportError);
+    else xuiPoller.sync(false);
+}
+
+const refresh = createRefresher({
+    stats: () => loadStats(),
+    subscriptions: () => loadSubscriptions(),
+    nodes: () => loadNodes(),
+    users: () => loadUsers(),
+    templates: () => loadTemplates()
+}, { aliases: { relay: 'nodes' } });
+
+function refreshAfterNodeChange() {
+    return refresh(['nodes', 'subscriptions', 'users', 'stats']);
 }
 
 // ============ 统计信息 ============
 
 async function loadStats() {
+    const ticket = seq.start('stats');
     try {
-        const response = await fetch('/api/stats');
-        const stats = await response.json();
-        
-        document.getElementById('stat-subscriptions').textContent = stats.subscriptions;
-        document.getElementById('stat-nodes').textContent = stats.nodes;
-        document.getElementById('stat-users').textContent = stats.users;
-        document.getElementById('stat-templates').textContent = stats.templates || 0;
+        const stats = await api('/api/stats', { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        $('stat-subscriptions').textContent = String(stats.subscriptions ?? 0);
+        $('stat-nodes').textContent = String(stats.nodes ?? 0);
+        $('stat-users').textContent = String(stats.users ?? 0);
+        $('stat-templates').textContent = String(stats.templates ?? 0);
     } catch (error) {
-        console.error('加载统计信息失败:', error);
+        if (!isAbortError(error)) reportError(error, '加载统计信息失败');
     }
 }
 
 // ============ 订阅管理 ============
 
-async function loadSubscriptions() {
-    try {
-        const response = await fetch('/api/subscriptions');
-        allSubscriptions = await response.json();
-        
-        const tbody = document.querySelector('#subscriptions-table tbody');
-        tbody.innerHTML = '';
-        
-        allSubscriptions.forEach(sub => {
-            // 显示所有关联的用户
-            const userBadges = sub.user_names && sub.user_names.length > 0
-                ? sub.user_names.map(name => `<span class="badge badge-success" style="margin-right: 4px;">${name}</span>`).join('')
-                : '<span class="badge badge-secondary">未分配</span>';
-            
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td><strong>${sub.name}</strong></td>
-                <td>${userBadges}</td>
-                <td><span class="badge badge-info">${sub.node_count} 个</span></td>
-                <td>${sub.created_at}</td>
-                <td class="action-buttons">
-                    <button class="btn btn-primary btn-small" onclick="showManageSubscriptionNodesModal(${sub.id}, '${sub.name.replace(/'/g, "\\'")}')">📌 管理节点</button>
-                    <button class="btn btn-secondary btn-small" onclick="rotateSubscriptionLink('subscriptions', ${sub.id})">换链接</button>
-                    <button class="btn btn-danger btn-small" onclick="deleteSubscription(${sub.id})">删除</button>
-                </td>
-            `;
-            tbody.appendChild(row);
-        });
-    } catch (error) {
-        console.error('加载订阅失败:', error);
-    }
+function loadSubscriptions() {
+    const tbody = tbodyOf('subscriptions-table');
+    return loadResource({
+        key: 'subscriptions', url: '/api/subscriptions', state: subState, tbody, colspan: 6,
+        apply: data => {
+            subState.items = Array.isArray(data) ? data : [];
+            renderRows(tbody, subState.items, R.subscriptionRow, {
+                colspan: 6, empty: '暂无分组，点击右上角“创建分组”添加'
+            });
+        }
+    });
 }
 
 function showAddSubscriptionModal() {
-    document.getElementById('addSubscriptionModal').style.display = 'block';
-    document.getElementById('subName').value = '';
+    $('subName').value = '';
+    openModal('addSubscriptionModal');
 }
 
 async function addSubscription() {
-    const name = document.getElementById('subName').value.trim();
-    
-    if (!name) {
-        alert('请填写分组名称');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/subscriptions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('addSubscriptionModal');
-            loadSubscriptions();
-            loadStats();
-        } else {
-            alert('创建失败: ' + data.message);
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
+    const name = $('subName').value.trim();
+    if (!name) return warn('请填写分组名称');
+    await api('/api/subscriptions', { method: 'POST', body: { name } });
+    closeModal('addSubscriptionModal');
+    notify.success('分组已创建');
+    refresh(['subscriptions', 'stats']);
 }
-
 
 async function deleteSubscription(id) {
-    if (!confirm('确定要删除此订阅及其所有节点吗？此操作不可恢复。')) return;
-    
-    try {
-        const response = await fetch(`/api/subscriptions/${id}`, {
-            method: 'DELETE'
+    const ok = await confirmDialog({
+        title: '删除分组', message: '确定要删除此订阅分组吗？此操作不可恢复。', confirmText: '删除', danger: true
+    });
+    if (!ok) return;
+    showResponseWarning(await api(`/api/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+    notify.success('分组已删除');
+    refreshAfterNodeChange();
+}
+
+async function toggleSubscriptionEnabled(id, enabled) {
+    await api(`/api/subscriptions/${encodeURIComponent(id)}`, { method: 'PUT', body: { enabled: Boolean(enabled) } });
+    notify.success(enabled ? '分组已启用' : '分组已停用');
+    refresh(['subscriptions']);
+}
+
+async function rotateSubscriptionLink(resource, id) {
+    if (!['users', 'subscriptions'].includes(resource)) return;
+    const ok = await confirmDialog({
+        title: '更换订阅链接',
+        message: '要更换订阅链接并撤销所有旧链接吗？客户端需要更新订阅地址。',
+        confirmText: '更换链接',
+        danger: true
+    });
+    if (!ok) return;
+    const data = await api(`/api/${resource}/${encodeURIComponent(id)}/regenerate-token`, { method: 'POST' });
+    if (resource === 'users') {
+        notify.success('订阅链接已更换');
+        refresh(['users']);
+    } else {
+        await copyText(`${location.origin}/sub/subscription/${encodeURIComponent(data.token || '')}`, {
+            successMessage: '订阅链接已更换，新链接已复制到剪贴板'
         });
-        
-        if (response.ok) {
-            loadSubscriptions();
-            loadNodes();
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('删除失败');
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
+        refresh(['subscriptions']);
     }
 }
 
-async function showManageSubscriptionNodesModal(subscriptionId, subscriptionName) {
-    currentSubscriptionId = subscriptionId;
-    document.getElementById('manageSubscriptionName').textContent = subscriptionName;
-    
-    // 获取分组当前节点
-    const response = await fetch(`/api/subscriptions/${subscriptionId}/nodes`);
-    const subscriptionNodes = await response.json();
-    const subscriptionNodeIds = subscriptionNodes.map(n => n.id);
-    
-    // 渲染节点列表
-    const container = document.getElementById('subscriptionNodeSelection');
-    container.innerHTML = '';
-    
-    allNodes.forEach(node => {
-        const div = document.createElement('div');
-        div.className = 'node-item';
-        div.innerHTML = `
-            <input type="checkbox" id="sub-node-${node.id}" value="${node.id}" 
-                   ${subscriptionNodeIds.includes(node.id) ? 'checked' : ''}>
-            <div class="node-item-info">
-                <div class="node-item-name">${node.name}</div>
-                <div class="node-item-meta">${node.protocol.toUpperCase()}  • ${node.subscription_name}</div>
-            </div>
-        `;
-        
-        div.addEventListener('click', (e) => {
-            if (e.target.tagName !== 'INPUT') {
-                const checkbox = div.querySelector('input');
-                checkbox.checked = !checkbox.checked;
-            }
+async function showManageSubscriptionNodesModal(subscriptionId) {
+    const sub = subState.items.find(item => Number(item.id) === Number(subscriptionId));
+    subState.manageId = Number(subscriptionId);
+    $('manageSubscriptionName').textContent = sub ? sub.name : '';
+    const container = $('subscriptionNodeSelection');
+    containerState(container, 'loading', { message: '正在加载分组节点…' });
+    openModal('manageSubscriptionNodesModal');
+
+    const ticket = seq.start('subscription-nodes');
+    try {
+        const subscriptionNodes = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/nodes`, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        const selected = new Set((subscriptionNodes || []).map(node => Number(node.id)));
+        if (!nodeState.items.length) {
+            containerState(container, 'empty', { message: '暂无节点，请先在节点管理中添加节点' });
+            return;
+        }
+        container.innerHTML = nodeState.items.map(node => R.nodeSelectionItem(node, {
+            checked: selected.has(Number(node.id)), idPrefix: 'sub-node'
+        })).join('');
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        containerState(container, 'error', {
+            message: `加载失败：${error.message}`, retry: () => showManageSubscriptionNodesModal(subscriptionId)
         });
-        
-        container.appendChild(div);
-    });
-    
-    document.getElementById('manageSubscriptionNodesModal').style.display = 'block';
+    }
 }
 
 async function saveSubscriptionNodes() {
-    const checkboxes = document.querySelectorAll('#subscriptionNodeSelection input[type="checkbox"]:checked');
-    const nodeIds = Array.from(checkboxes).map(cb => parseInt(cb.value));
-    
-    try {
-        const response = await fetch(`/api/subscriptions/${currentSubscriptionId}/nodes`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ node_ids: nodeIds })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('manageSubscriptionNodesModal');
-            // 刷新所有相关数据
-            loadSubscriptions();
-            loadNodes();
-            loadUsers();
-        } else {
-            alert('保存失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    }
+    const nodeIds = Array.from(document.querySelectorAll('#subscriptionNodeSelection input[type="checkbox"]:checked'))
+        .map(checkbox => Number(checkbox.value));
+    await api(`/api/subscriptions/${encodeURIComponent(subState.manageId)}/nodes`, {
+        method: 'POST', body: { node_ids: nodeIds }
+    });
+    closeModal('manageSubscriptionNodesModal');
+    notify.success('分组节点已保存');
+    refresh(['subscriptions', 'nodes', 'users']);
 }
 
 // ============ 节点管理 ============
 
-async function loadNodes() {
-    try {
-        const response = await fetch('/api/nodes');
-        allNodes = await response.json();
-        
-        const tbody = document.querySelector('#nodes-table tbody');
-        tbody.innerHTML = '';
-        
-        allNodes.forEach(node => {
-            // 显示所有关联的用户
-            const userBadges = node.user_names && node.user_names.length > 0
-                ? node.user_names.map(name => `<span class="badge badge-success" style="margin-right: 4px;">${name}</span>`).join('')
-                : '<span class="badge badge-secondary">未分配</span>';
-            
-            // 订阅名称显示为badge
-            const subscriptionBadge = node.subscription_name === '手动添加'
-                ? '<span class="badge badge-secondary">手动添加</span>'
-                : `<span class="badge badge-primary">${node.subscription_name}</span>`;
-            
-            const row = document.createElement('tr');
-            row.dataset.nodeId = node.id;
-            row.innerHTML = `
-                <td style="text-align: center;">
-                    <input type="checkbox" class="node-checkbox" value="${node.id}" onchange="updateBatchDeleteButton()">
-                </td>
-                <td>
-                    <strong>${node.name}</strong>
-                    ${node.name !== node.original_name ? `<br><small style="color: #999;">原:  ${node.original_name}</small>` : ''}
-                </td>
-                <td><span class="badge badge-info">${node.protocol.toUpperCase()}</span></td>
-                <td>${subscriptionBadge}</td>
-                <td>${userBadges}</td>
-                <td>
-                    <span class="node-drag-handle" draggable="true" role="button" aria-label="拖动排序" title="拖动调整节点顺序">⠿</span>
-                    <span class="order-badge" onclick="editNodeOrder(${node.id}, ${node.order || 0})" style="cursor: pointer;" title="点击修改排序">${node.order || 0}</span>
-                </td>
-                <td class="action-buttons">
-                    <button class="btn btn-info btn-small" onclick="showEditNodeModal(${node.id})">✏️ 编辑</button>
-                    <button class="btn btn-primary btn-small" onclick="renameNode(${node.id}, '${node.name.replace(/'/g, "\\'")}')">📝 重命名</button>
-                    <button class="btn btn-success btn-small" onclick="exportNode(${node.id})">📤 导出</button>
-                    <button class="btn btn-danger btn-small" onclick="deleteNode(${node.id})">删除</button>
-                </td>
-            `;
-            tbody.appendChild(row);
-        });
-        
-        setupNodeDragSorting(tbody);
+function nodesTbody() {
+    return tbodyOf('nodes-table');
+}
 
-        // 重置全选框和批量删除按钮
-        document.getElementById('selectAllNodes').checked = false;
-        updateBatchDeleteButton();
-    } catch (error) {
-        console.error('加载节点失败:', error);
+function relayTbody() {
+    return tbodyOf('relay-nodes-table');
+}
+
+function nodeReloadBlocked() {
+    return nodeState.orderSaving || Boolean(nodeState.sortable?.isDragging());
+}
+
+async function loadNodes() {
+    if (nodeReloadBlocked()) {
+        nodeState.reloadPending = true;
+        return;
     }
+    const ticket = seq.start('nodes');
+    if (!nodeState.loaded) {
+        tableState(nodesTbody(), 'loading', { colspan: 7 });
+        tableState(relayTbody(), 'loading', { colspan: 5 });
+    }
+    try {
+        const nodes = await api('/api/nodes', { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        if (nodeReloadBlocked()) {
+            nodeState.reloadPending = true;
+            return;
+        }
+        nodeState.items = Array.isArray(nodes) ? nodes : [];
+        nodeState.loaded = true;
+        renderNodes();
+        await renderRelayNodes(ticket);
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        if (!nodeState.loaded) {
+            const retry = () => refresh(['nodes']);
+            tableState(nodesTbody(), 'error', { colspan: 7, message: `加载节点失败：${error.message}`, retry });
+            tableState(relayTbody(), 'error', { colspan: 5, message: `加载链式节点失败：${error.message}`, retry });
+        } else {
+            reportError(error, '刷新节点失败');
+        }
+    }
+}
+
+function renderNodes() {
+    const tbody = nodesTbody();
+    renderRows(tbody, nodeState.items, R.nodeRow, {
+        colspan: 7, empty: '暂无节点，点击右上角添加、导入或手动创建节点'
+    });
+    tbody.querySelectorAll('.node-drag-handle').forEach(handle => { handle.style.touchAction = 'none'; });
+    $('selectAllNodes').checked = false;
+    updateBatchDeleteButton();
 }
 
 function showAddNodeModal() {
-    // 填充订阅选择下拉框
-    const select = document.getElementById('nodeSubscription');
-    select.innerHTML = '<option value="">不归属任何分组</option>';
-    allSubscriptions.forEach(sub => {
-        const option = document.createElement('option');
-        option.value = sub.id;
-        option.textContent = sub.name;
-        select.appendChild(option);
-    });
-    
-    document.getElementById('addNodeModal').style.display = 'block';
-    document.getElementById('nodeName').value = '';
-    document.getElementById('nodeUrl').value = '';
+    fillSubscriptionSelect('nodeSubscription');
+    $('nodeName').value = '';
+    $('nodeUrl').value = '';
+    openModal('addNodeModal');
 }
 
 function showBatchImportModal() {
-    // 填充订阅选择下拉框
-    const select = document.getElementById('importSubscription');
-    select.innerHTML = '<option value="">不归属任何分组</option>';
-    allSubscriptions.forEach(sub => {
-        const option = document.createElement('option');
-        option.value = sub.id;
-        option.textContent = sub.name;
-        select.appendChild(option);
-    });
-    
-    document.getElementById('batchImportModal').style.display = 'block';
-    document.getElementById('importUrl').value = '';
+    fillSubscriptionSelect('importSubscription');
+    $('importUrl').value = '';
+    openModal('batchImportModal');
 }
 
 async function addNode() {
-    const name = document.getElementById('nodeName').value.trim();
-    const url = document.getElementById('nodeUrl').value.trim();
-    const subscription_id = document.getElementById('nodeSubscription').value || null;
-    
-    if (!url) {
-        alert('请输入节点配置');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/nodes', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, url, subscription_id })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            alert('✅ 节点添加成功');
-            closeModal('addNodeModal');
-            loadNodes();
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('❌ 添加失败: ' + data.message);
-        }
-    } catch (error) {
-        alert('❌ 添加失败: ' + error.message);
-    }
+    const name = $('nodeName').value.trim();
+    const url = $('nodeUrl').value.trim();
+    const subscription_id = $('nodeSubscription').value || null;
+    if (!url) return warn('请输入节点配置');
+    await api('/api/nodes', { method: 'POST', body: { name, url, subscription_id } });
+    closeModal('addNodeModal');
+    notify.success('节点添加成功');
+    refreshAfterNodeChange();
 }
 
 async function batchImportNodes() {
-    const url = document.getElementById('importUrl').value.trim();
-    const subscription_id = document.getElementById('importSubscription').value || null;
-    
-    if (!url) {
-        alert('请输入订阅链接');
-        return;
-    }
-    
-    if (!confirm('确定要从此链接导入节点吗？')) return;
-    
-    try {
-        const response = await fetch('/api/nodes/batch-import', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url, subscription_id })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('batchImportModal');
-            loadNodes();
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('导入失败: ' + data.message);
-        }
-    } catch (error) {
-        alert('导入失败: ' + error.message);
-    }
+    const url = $('importUrl').value.trim();
+    const subscription_id = $('importSubscription').value || null;
+    if (!url) return warn('请输入订阅链接');
+    const ok = await confirmDialog({ title: '批量导入节点', message: '确定要从此链接导入节点吗？', confirmText: '开始导入' });
+    if (!ok) return;
+    const data = await api('/api/nodes/batch-import', { method: 'POST', body: { url, subscription_id } });
+    closeModal('batchImportModal');
+    notify.success(data?.message || '节点导入完成');
+    refreshAfterNodeChange();
 }
 
 async function exportNode(id) {
-    try {
-        const response = await fetch(`/api/nodes/${id}/export`);
-        const data = await response.json();
-
-        if (!response.ok || !data.success) {
-            alert(data.message || '导出失败');
-            return;
-        }
-
-        const shareUrl = data.url;
-        if (navigator.clipboard && window.isSecureContext) {
-            await navigator.clipboard.writeText(shareUrl);
-            alert('✅ 节点分享链接已复制，可直接粘贴到 v2rayN / v2rayNG 等客户端导入');
-        } else {
-            window.prompt('复制以下节点分享链接:', shareUrl);
-        }
-    } catch (error) {
-        alert('导出失败: ' + error.message);
-    }
+    const data = await api(`/api/nodes/${encodeURIComponent(id)}/export`);
+    await copyText(data.url, {
+        title: '节点分享链接',
+        successMessage: '节点分享链接已复制，可直接粘贴到 v2rayN / v2rayNG 等客户端导入'
+    });
 }
 
-async function renameNode(id, currentName) {
-    const newName = prompt('输入新名称', currentName);
-    if (!newName || newName === currentName) return;
-    
-    try {
-        const response = await fetch(`/api/nodes/${id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: newName })
-        });
-        
-        if (response.ok) {
-            // 刷新所有相关数据
-            loadNodes();
-            loadRelayNodes();
-        } else {
-            alert('重命名失败');
-        }
-    } catch (error) {
-        alert('重命名失败: ' + error.message);
-    }
+async function renameNode(id) {
+    const node = nodeState.items.find(item => Number(item.id) === Number(id));
+    const currentName = node ? node.name : '';
+    const newName = await promptDialog({
+        title: '重命名节点', label: '新名称', value: currentName, confirmText: '保存',
+        validate: value => (value.trim() ? '' : '名称不能为空')
+    });
+    if (newName === null || newName.trim() === currentName) return;
+    await api(`/api/nodes/${encodeURIComponent(id)}`, { method: 'PUT', body: { name: newName.trim() } });
+    notify.success('节点已重命名');
+    refresh(['nodes']);
 }
 
 async function deleteNode(id) {
-    if (!confirm('确定要删除此节点吗？')) return;
-    
-    try {
-        const response = await fetch(`/api/nodes/${id}`, {
-            method: 'DELETE'
-        });
-        
-        if (response.ok) {
-            loadNodes();
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('删除失败');
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
+    const ok = await confirmDialog({ title: '删除节点', message: '确定要删除此节点吗？', confirmText: '删除', danger: true });
+    if (!ok) return;
+    showResponseWarning(await api(`/api/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+    notify.success('节点已删除');
+    refreshAfterNodeChange();
 }
 
-// ============ 批量删除节点功能 ============
+// ============ 批量删除节点 ============
 
 function toggleAllNodeSelection() {
-    const selectAllCheckbox = document.getElementById('selectAllNodes');
-    const checkboxes = document.querySelectorAll('.node-checkbox');
-    
-    checkboxes.forEach(checkbox => {
-        checkbox.checked = selectAllCheckbox.checked;
-    });
-    
+    const checked = $('selectAllNodes').checked;
+    document.querySelectorAll('#nodes-table .node-checkbox').forEach(checkbox => { checkbox.checked = checked; });
     updateBatchDeleteButton();
 }
 
 function updateBatchDeleteButton() {
-    const checkboxes = document.querySelectorAll('.node-checkbox:checked');
-    const batchDeleteBtn = document.getElementById('batchDeleteBtn');
-    
-    if (checkboxes.length > 0) {
-        batchDeleteBtn.style.display = 'inline-block';
-        batchDeleteBtn.textContent = `🗑️ 批量删除 (${checkboxes.length})`;
-    } else {
-        batchDeleteBtn.style.display = 'none';
-    }
-    
-    // 更新全选框的状态
-    const allCheckboxes = document.querySelectorAll('.node-checkbox');
-    const selectAllCheckbox = document.getElementById('selectAllNodes');
-    
-    if (allCheckboxes.length > 0) {
-        selectAllCheckbox.checked = checkboxes.length === allCheckboxes.length;
-        // 使用不确定状态表示部分选中
-        selectAllCheckbox.indeterminate = checkboxes.length > 0 && checkboxes.length < allCheckboxes.length;
-    }
+    const checked = document.querySelectorAll('#nodes-table .node-checkbox:checked').length;
+    const total = document.querySelectorAll('#nodes-table .node-checkbox').length;
+    const button = $('batchDeleteBtn');
+    setVisible(button, checked > 0);
+    if (checked > 0) button.textContent = `🗑️ 批量删除 (${checked})`;
+    const selectAll = $('selectAllNodes');
+    selectAll.checked = total > 0 && checked === total;
+    selectAll.indeterminate = checked > 0 && checked < total;
 }
 
 async function batchDeleteNodes() {
-    const checkboxes = document.querySelectorAll('.node-checkbox:checked');
-    const nodeIds = Array.from(checkboxes).map(cb => parseInt(cb.value));
-    
-    if (nodeIds.length === 0) {
-        alert('请先选择要删除的节点');
-        return;
-    }
-    
-    if (!confirm(`确定要删除选中的 ${nodeIds.length} 个节点吗？此操作不可恢复。`)) {
-        return;
-    }
-    
+    const nodeIds = Array.from(document.querySelectorAll('#nodes-table .node-checkbox:checked'))
+        .map(checkbox => Number(checkbox.value));
+    if (!nodeIds.length) return warn('请先选择要删除的节点');
+    const ok = await confirmDialog({
+        title: '批量删除节点',
+        message: `确定要删除选中的 ${nodeIds.length} 个节点吗？此操作不可恢复。`,
+        confirmText: '删除',
+        danger: true
+    });
+    if (!ok) return;
+    const data = await api('/api/nodes/batch-delete', { method: 'POST', body: { node_ids: nodeIds } });
+    showResponseWarning(data);
+    notify.success(data?.message || '节点已删除');
+    refreshAfterNodeChange();
+}
+
+// ============ 节点排序（二维拖拽 + 键盘） ============
+
+function setNodeOrderStatus(message) {
+    const status = $('nodeOrderStatus');
+    if (status) status.textContent = message;
+}
+
+function setupNodeSorting() {
+    nodeState.sortable = window.ClashShareNodeSort.createSortable({
+        container: nodesTbody(),
+        itemSelector: 'tr[data-node-id]',
+        handleSelector: '.node-drag-handle',
+        getId: row => Number(row.dataset.nodeId),
+        isLocked: () => nodeState.orderSaving,
+        onStatus: setNodeOrderStatus,
+        onCommit: saveNodeOrder
+    });
+}
+
+async function saveNodeOrder(nodeIds) {
+    nodeState.orderSaving = true;
+    const table = $('nodes-table');
+    table.setAttribute('aria-busy', 'true');
+    setNodeOrderStatus('正在保存排序…');
+    let reloadFromServer = false;
     try {
-        const response = await fetch('/api/nodes/batch-delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ node_ids: nodeIds })
+        await api('/api/nodes/reorder', { method: 'PUT', body: { node_ids: nodeIds } });
+        const nodesById = new Map(nodeState.items.map(node => [Number(node.id), node]));
+        nodeState.items = nodeIds.map((id, order) => ({ ...nodesById.get(id), order }));
+        nodesTbody().querySelectorAll('tr[data-node-id]').forEach((row, order) => {
+            const badge = row.querySelector('.order-badge');
+            if (!badge) return;
+            badge.textContent = String(order);
+            badge.setAttribute('aria-label', `排序 ${order}，点击移动到指定位置`);
         });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            alert(`✅ ${data.message}`);
-            loadNodes();
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('❌ 删除失败: ' + data.message);
-        }
+        setNodeOrderStatus('排序已保存');
     } catch (error) {
-        alert('❌ 删除失败: ' + error.message);
+        reloadFromServer = true;
+        setNodeOrderStatus('保存失败，已从服务器重新加载顺序');
+        reportError(error, '保存排序失败');
+    } finally {
+        nodeState.orderSaving = false;
+        table.removeAttribute('aria-busy');
+        if (reloadFromServer || nodeState.reloadPending) {
+            nodeState.reloadPending = false;
+            refresh(['nodes']);
+        }
     }
+}
+
+async function moveNodeToPosition(nodeId) {
+    if (nodeState.orderSaving) return warn('正在保存排序，请稍候');
+    const ids = nodeState.items.map(node => Number(node.id));
+    const index = ids.indexOf(Number(nodeId));
+    if (index === -1) return;
+    const node = nodeState.items[index];
+    const value = await promptDialog({
+        title: '移动节点',
+        message: `将「${node.name}」移动到第几位？（1 - ${ids.length}）`,
+        label: '目标位置',
+        type: 'number',
+        value: index + 1,
+        min: 1,
+        max: ids.length,
+        confirmText: '移动',
+        validate: text => {
+            const position = Number(text);
+            return Number.isInteger(position) && position >= 1 && position <= ids.length
+                ? '' : `请输入 1 到 ${ids.length} 之间的整数`;
+        }
+    });
+    if (value === null) return;
+    await nodeState.sortable.moveTo(Number(nodeId), Number(value) - 1);
 }
 
 // ============ 用户管理 ============
 
-function formatTrafficGb(bytes, decimals = 3) {
-    const gb = Number(bytes || 0) / 1024 / 1024 / 1024;
-    const fixed = gb.toFixed(decimals);
-    return `${fixed.replace(/\.?0+$/, '') || '0'} GB`;
+function loadUsers() {
+    const tbody = tbodyOf('users-table');
+    return loadResource({
+        key: 'users', url: '/api/users', state: userState, tbody, colspan: 10,
+        apply: users => {
+            userState.items = Array.isArray(users) ? users : [];
+            const existingIds = new Set(userState.items.map(user => Number(user.id)));
+            Array.from(userState.expanded).forEach(id => {
+                if (!existingIds.has(id)) userState.expanded.delete(id);
+            });
+            renderRows(tbody, userState.items, user => R.userRows(user, {
+                origin: location.origin,
+                expanded: userState.expanded.has(Number(user.id))
+            }), { colspan: 10, empty: '暂无用户，点击右上角“添加用户”创建' });
+            userState.expanded.forEach(id => loadUserOwnedNodes(id));
+        }
+    });
 }
 
-async function loadUsers() {
-    try {
-        const response = await fetch('/api/users');
-        const users = await response.json();
-
-        const tbody = document.querySelector('#users-table tbody');
-        tbody.innerHTML = '';
-
-        users.forEach(user => {
-            const hasCustomLink = Boolean(user.custom_slug && user.custom_slug_enabled);
-            const token = hasCustomLink ? user.custom_slug : user.subscription_token;
-            const subUrl = `${window.location.origin}/sub/user/${token}`;
-            const shadowrocketSubUrl = `${subUrl}/shadowrocket`;
-            const linkTitle = hasCustomLink ? '自定义订阅链接' : '随机订阅链接';
-            const templateName = user.template_name || '默认';
-            const directNodeText = user.direct_node_count
-                ? `<br><small style="color: #7f8c8d;">直分 ${user.direct_node_count} 个</small>`
-                : '';
-            const trafficLimit = Number(user.traffic_limit || 0);
-            const trafficUsed = Number(user.traffic_used || 0);
-            const trafficText = `${formatTrafficGb(trafficUsed)} / ${trafficLimit ? formatTrafficGb(trafficLimit) : '不限'}`;
-            const expanded = expandedUserNodeRows.has(Number(user.id));
-            const row = document.createElement('tr');
-            row.className = 'user-summary-row';
-            row.dataset.userId = user.id;
-            row.innerHTML = `
-                <td class="user-expand-cell">
-                    <button class="user-row-toggle ${expanded ? 'expanded' : ''}" type="button" data-user-node-toggle="${user.id}" aria-label="${expanded ? '收起节点' : '展开节点'}" onclick="toggleUserOwnedNodes(${user.id})">${expanded ? '▾' : '▸'}</button>
-                </td>
-                <td><strong>${escapeHtml(user.username)}</strong></td>
-                <td>${user.remark ? escapeHtml(user.remark) : '-'}</td>
-                <td><span class="badge badge-info">${escapeHtml(templateName)}</span></td>
-                <td><span class="badge badge-primary">${user.subscription_count} 个</span></td>
-                <td><span class="badge badge-info">${user.node_count} 个</span>${directNodeText}</td>
-                <td>${trafficText}</td>
-                <td>
-                    <span class="badge ${user.enabled ? 'badge-success' : 'badge-danger'}">
-                        ${user.enabled ? '启用' : '禁用'}
-                    </span>
-                </td>
-                <td>
-                    <div class="subscription-link-stack">
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <code class="url-display" style="flex: 1;" title="${linkTitle}">${escapeHtml(truncateUrl(subUrl, 40))}</code>
-                            <button class="copy-btn" onclick="copyToClipboard('${escapeJs(subUrl)}')">📋 复制</button>
-                        </div>
-                        <div class="subscription-link-row">
-                            <span class="subscription-link-label">Shadowrocket</span>
-                            <code class="url-display" title="Shadowrocket 订阅链接">${escapeHtml(truncateUrl(shadowrocketSubUrl, 40))}</code>
-                            <button class="copy-btn" onclick="copyToClipboard('${escapeJs(shadowrocketSubUrl)}')">📋 复制</button>
-                        </div>
-                    </div>
-                </td>
-                <td class="action-buttons">
-                    <button class="btn btn-primary btn-small" onclick="showAssignSubscriptionsModal(${user.id}, '${escapeJs(user.username)}')">📌 管理订阅</button>
-                    <button class="btn btn-info btn-small" onclick="showAssignUserNodesModal(${user.id}, '${escapeJs(user.username)}')">🌐 管理节点</button>
-                    <button class="btn btn-secondary btn-small" onclick="showEditUserModal(${user.id})">✏️ 编辑</button>
-                    <button class="btn btn-secondary btn-small" onclick="toggleUserStatus(${user.id}, ${!user.enabled})">${user.enabled ? '停用订阅' : '启用订阅'}</button>
-                    <button class="btn btn-secondary btn-small" onclick="rotateSubscriptionLink('users', ${user.id})">换链接</button>
-                    <button class="btn btn-danger btn-small" onclick="deleteUser(${user.id})">删除</button>
-                </td>
-            `;
-            tbody.appendChild(row);
-
-            const detailRow = document.createElement('tr');
-            detailRow.className = 'user-node-detail-row';
-            detailRow.id = `user-node-detail-${user.id}`;
-            detailRow.style.display = expanded ? 'table-row' : 'none';
-            detailRow.innerHTML = `
-                <td colspan="10">
-                    <div class="user-node-detail-panel" id="user-node-detail-panel-${user.id}">
-                        <div class="user-node-detail-loading">加载节点中...</div>
-                    </div>
-                </td>
-            `;
-            tbody.appendChild(detailRow);
-            if (expanded) {
-                loadUserOwnedNodes(user.id);
-            }
-        });
-    } catch (error) {
-        console.error('加载用户失败:', error);
-    }
+function findUser(userId) {
+    return userState.items.find(user => Number(user.id) === Number(userId)) || null;
 }
 
-function setUserNodeToggleState(userId, expanded) {
-    const button = document.querySelector(`[data-user-node-toggle="${userId}"]`);
-    if (!button) return;
-    button.classList.toggle('expanded', expanded);
-    button.textContent = expanded ? '▾' : '▸';
-    button.setAttribute('aria-label', expanded ? '收起节点' : '展开节点');
-}
-
-async function toggleUserOwnedNodes(userId) {
-    const numericUserId = Number(userId);
-    const detailRow = document.getElementById(`user-node-detail-${numericUserId}`);
+function toggleUserOwnedNodes(userId) {
+    const id = Number(userId);
+    const detailRow = $(`user-node-detail-${id}`);
     if (!detailRow) return;
-
-    const expanded = !expandedUserNodeRows.has(numericUserId);
-    if (!expanded) {
-        expandedUserNodeRows.delete(numericUserId);
-        detailRow.style.display = 'none';
-        setUserNodeToggleState(numericUserId, false);
-        return;
+    const expanded = !userState.expanded.has(id);
+    if (expanded) userState.expanded.add(id);
+    else userState.expanded.delete(id);
+    setVisible(detailRow, expanded);
+    const button = document.querySelector(`[data-user-node-toggle="${id}"]`);
+    if (button) {
+        button.classList.toggle('expanded', expanded);
+        button.textContent = expanded ? '▾' : '▸';
+        button.setAttribute('aria-expanded', String(expanded));
+        button.setAttribute('aria-label', expanded ? '收起节点' : '展开节点');
     }
-
-    expandedUserNodeRows.add(numericUserId);
-    detailRow.style.display = 'table-row';
-    setUserNodeToggleState(numericUserId, true);
-    await loadUserOwnedNodes(numericUserId);
+    if (expanded) loadUserOwnedNodes(id);
+    else seq.cancel(`owned-${id}`);
 }
 
 function renderUserOwnedNodes(userId, clients) {
-    const panel = document.getElementById(`user-node-detail-panel-${userId}`);
+    const panel = $(`user-node-detail-panel-${userId}`);
     if (!panel) return;
     if (!clients.length) {
-        panel.innerHTML = '<div class="user-node-detail-empty">当前用户还没有 3x-ui 节点</div>';
+        containerState(panel, 'empty', { message: '当前用户还没有 3x-ui 节点', className: 'user-node-detail-empty' });
         return;
     }
-
     panel.innerHTML = `
         <div class="user-node-detail-list">
-            ${clients.map(client => {
-                const originalHost = client.backend_public_host || '';
-                const originalPort = Number(client.inbound_port || 0);
-                const effectiveHost = client.subscription_effective_host || originalHost || '-';
-                const effectivePort = Number(client.subscription_effective_port || originalPort || 0);
-                const overrideHost = client.subscription_host || '';
-                const overridePort = Number(client.subscription_port || 0);
-                const inboundTotal = Number(client.inbound_total ?? client.traffic_limit ?? 0);
-                const inboundUsed = Number(client.inbound_used ?? client.traffic_used ?? 0);
-                const usage = `${formatBytes(inboundUsed)} / ${inboundTotal ? formatBytes(inboundTotal) : '不限'}`;
-                const expiryText = userNodeExpiryLabel(client.inbound_expiry_time ?? client.expiry_time);
-                const resetText = userNodeResetLabel(Number(client.inbound_reset || 0));
-                const statusText = client.enabled ? '启用' : '禁用';
-                const originalEndpoint = `${originalHost || '-'}:${originalPort || '-'}`;
-                const effectiveEndpoint = `${effectiveHost || '-'}:${effectivePort || '-'}`;
-                return `
-                    <div class="user-owned-node-card" data-user-owned-node-id="${client.id}">
-                        <div class="user-owned-node-main">
-                            <div>
-                                <strong>${escapeHtml(client.display_name || client.inbound_name || client.client_email)}</strong>
-                                <span class="badge ${client.enabled ? 'badge-success' : 'badge-secondary'}">${statusText}</span>
-                            </div>
-                            <small>${escapeHtml(client.backend_name)} · ${escapeHtml(client.inbound_name)} · ${escapeHtml(String(client.inbound_protocol || '').toUpperCase())}</small>
-                            <small>原始节点：${escapeHtml(originalEndpoint)} · 订阅输出：${escapeHtml(effectiveEndpoint)}</small>
-                            <small>统计：${escapeHtml(usage)} · ${escapeHtml(expiryText)} · ${escapeHtml(resetText)}</small>
-                        </div>
-                        <div class="user-owned-node-endpoint">
-                            <label>
-                                <span>订阅 IP / 域名</span>
-                                <input type="text" class="user-owned-node-host" value="${escapeHtml(overrideHost)}" placeholder="${escapeHtml(originalHost || '原始地址')}">
-                            </label>
-                            <label>
-                                <span>订阅端口</span>
-                                <input type="number" min="1" max="65535" class="user-owned-node-port" value="${overridePort || ''}" placeholder="${escapeHtml(originalPort || '原始端口')}">
-                            </label>
-                            <button class="btn btn-secondary btn-small" type="button" data-user-owned-node-save="${client.id}" onclick="saveUserOwnedNodeEndpoint(${userId}, ${client.id})">保存覆盖</button>
-                        </div>
-                    </div>
-                `;
-            }).join('')}
+            ${clients.map(client => renderUserOwnedNodeCard(userId, client)).join('')}
+        </div>
+    `;
+}
+
+function renderUserOwnedNodeCard(userId, client) {
+    const originalHost = client.backend_public_host || '';
+    const originalPort = Number(client.inbound_port || 0);
+    const effectiveHost = client.subscription_effective_host || originalHost || '-';
+    const effectivePort = Number(client.subscription_effective_port || originalPort || 0);
+    const inboundTotal = Number(client.inbound_total ?? client.traffic_limit ?? 0);
+    const inboundUsed = Number(client.inbound_used ?? client.traffic_used ?? 0);
+    const usage = `${formatBytes(inboundUsed)} / ${inboundTotal ? formatBytes(inboundTotal) : '不限'}`;
+    const expiryText = userNodeExpiryLabel(client.inbound_expiry_time ?? client.expiry_time);
+    const resetText = userNodeResetLabel(Number(client.inbound_reset || 0));
+    const hostId = `owned-node-host-${client.id}`;
+    const portId = `owned-node-port-${client.id}`;
+    return `
+        <div class="user-owned-node-card" data-user-owned-node-id="${esc(client.id)}">
+            <div class="user-owned-node-main">
+                <div>
+                    <strong>${esc(client.display_name || client.inbound_name || client.client_email)}</strong>
+                    <span class="badge ${client.enabled ? 'badge-success' : 'badge-secondary'}">${client.enabled ? '启用' : '禁用'}</span>
+                </div>
+                <small>${esc(client.backend_name)} · ${esc(client.inbound_name)} · ${esc(String(client.inbound_protocol || '').toUpperCase())}</small>
+                <small>原始节点：${esc(`${originalHost || '-'}:${originalPort || '-'}`)} · 订阅输出：${esc(`${effectiveHost || '-'}:${effectivePort || '-'}`)}</small>
+                <small>统计：${esc(usage)} · ${esc(expiryText)} · ${esc(resetText)}</small>
+            </div>
+            <div class="user-owned-node-endpoint">
+                <label for="${esc(hostId)}">
+                    <span>订阅 IP / 域名</span>
+                    <input type="text" id="${esc(hostId)}" class="user-owned-node-host" value="${esc(client.subscription_host || '')}" placeholder="${esc(originalHost || '原始地址')}">
+                </label>
+                <label for="${esc(portId)}">
+                    <span>订阅端口</span>
+                    <input type="number" id="${esc(portId)}" min="1" max="65535" class="user-owned-node-port" value="${esc(Number(client.subscription_port || 0) || '')}" placeholder="${esc(originalPort || '原始端口')}">
+                </label>
+                <button class="btn btn-secondary btn-small" type="button" ${act('saveUserOwnedNodeEndpoint', userId, client.id)}>保存覆盖</button>
+            </div>
         </div>
     `;
 }
 
 async function loadUserOwnedNodes(userId) {
-    const panel = document.getElementById(`user-node-detail-panel-${userId}`);
+    const panel = $(`user-node-detail-panel-${userId}`);
     if (!panel) return;
-    panel.innerHTML = '<div class="user-node-detail-loading">加载节点中...</div>';
+    const ticket = seq.start(`owned-${userId}`);
+    containerState(panel, 'loading', { message: '加载节点中…', className: 'user-node-detail-loading' });
     try {
         const params = new URLSearchParams({ sync: '0', include_inbounds: '0' });
-        const response = await fetch(`/api/users/${userId}/xui-clients?${params.toString()}`);
-        const data = await response.json();
-        if (!data.success) {
-            panel.innerHTML = `<div class="user-node-detail-empty">${escapeHtml(data.message || '加载节点失败')}</div>`;
-            return;
-        }
+        const data = await api(`/api/users/${encodeURIComponent(userId)}/xui-clients?${params}`, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
         renderUserOwnedNodes(userId, data.clients || []);
     } catch (error) {
-        panel.innerHTML = `<div class="user-node-detail-empty">${escapeHtml(error.message || '加载节点失败')}</div>`;
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        containerState(panel, 'error', {
+            message: `加载节点失败：${error.message}`,
+            className: 'user-node-detail-empty',
+            retry: () => loadUserOwnedNodes(userId)
+        });
     }
 }
 
 async function saveUserOwnedNodeEndpoint(userId, clientId) {
-    const card = document.querySelector(`[data-user-owned-node-id="${clientId}"]`);
+    const card = document.querySelector(`[data-user-owned-node-id="${CSS.escape(String(clientId))}"]`);
     if (!card) return;
     const host = card.querySelector('.user-owned-node-host')?.value.trim() || '';
     const portValue = card.querySelector('.user-owned-node-port')?.value || '';
     const port = portValue === '' ? '' : Number(portValue);
     if (port !== '' && port !== 0 && (!Number.isInteger(port) || port < 1 || port > 65535)) {
-        alert('订阅端口必须在 1-65535 之间，留空则使用原始端口');
-        return;
+        return warn('订阅端口必须在 1-65535 之间，留空则使用原始端口');
     }
-
-    const button = card.querySelector(`[data-user-owned-node-save="${clientId}"]`);
-    const originalText = button?.textContent || '保存覆盖';
-    try {
-        if (button) {
-            button.disabled = true;
-            button.textContent = '保存中...';
-        }
-        const response = await fetch(`/api/users/${userId}/xui-clients/${clientId}/subscription-endpoint`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                subscription_host: host,
-                subscription_port: port
-            })
-        });
-        let data;
-        try {
-            data = await response.json();
-        } catch (parseError) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText || '响应不是 JSON'}`);
-        }
-        if (!response.ok || !data.success) {
-            alert('保存失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        await loadUserOwnedNodes(userId);
-        alert('保存成功');
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    } finally {
-        if (button) {
-            button.disabled = false;
-            button.textContent = originalText;
-        }
-    }
+    await api(`/api/users/${encodeURIComponent(userId)}/xui-clients/${encodeURIComponent(clientId)}/subscription-endpoint`, {
+        method: 'PUT',
+        body: { subscription_host: host, subscription_port: port }
+    });
+    notify.success('订阅地址覆盖已保存');
+    await loadUserOwnedNodes(userId);
 }
 
 function showAddUserModal() {
-    document.getElementById('addUserModal').style.display = 'block';
-    document.getElementById('userName').value = '';
-    document.getElementById('userRemark').value = '';
-    document.getElementById('userTrafficLimitGb').value = '0';
+    $('userName').value = '';
+    $('userRemark').value = '';
+    $('userTrafficLimitGb').value = '0';
+    openModal('addUserModal');
 }
 
 async function addUser() {
-    const username = document.getElementById('userName').value.trim();
-    const remark = document.getElementById('userRemark').value.trim();
-    const traffic_limit_gb = Number(document.getElementById('userTrafficLimitGb').value || 0);
-    
-    if (!username) {
-        alert('请填写名称');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/users', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, remark, traffic_limit_gb })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('addUserModal');
-            loadUsers();
-            loadStats();
-        } else {
-            alert('创建失败: ' + data.message);
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
+    const username = $('userName').value.trim();
+    const remark = $('userRemark').value.trim();
+    const traffic_limit_gb = Number($('userTrafficLimitGb').value || 0);
+    if (!username) return warn('请填写名称');
+    if (traffic_limit_gb < 0) return warn('流量限制不能小于 0');
+    await api('/api/users', { method: 'POST', body: { username, remark, traffic_limit_gb } });
+    closeModal('addUserModal');
+    notify.success('用户已创建');
+    refresh(['users', 'stats']);
 }
 
-async function showEditUserModal(userId) {
-    currentEditUserId = userId;
-    
-    // 获取用户信息
-    try {
-        const response = await fetch(`/api/users`);
-        const users = await response.json();
-        const user = users.find(u => u.id === userId);
-        
-        if (!user) {
-            alert('用户不存在');
-            return;
-        }
-        
-        // 填充用户信息
-        document.getElementById('editUserName').value = user.username;
-        document.getElementById('editUserRemark').value = user.remark || '';
-        document.getElementById('editUserCustomSlug').value = user.custom_slug || '';
-        document.getElementById('editUserCustomSlugEnabled').checked = Boolean(user.custom_slug_enabled);
-        document.getElementById('editUserTrafficLimitGb').value = user.traffic_limit_gb || 0;
-        
-        // 填充模板下拉框
-        const templateSelect = document.getElementById('editUserTemplate');
-        templateSelect.innerHTML = '<option value="">使用默认模板</option>';
-        
-        allTemplates.forEach(template => {
-            const option = document.createElement('option');
-            option.value = template.id;
-            option.textContent = template.name;
-            if (user.template_id === template.id) {
-                option.selected = true;
-            }
-            templateSelect.appendChild(option);
-        });
-        
-        document.getElementById('editUserModal').style.display = 'block';
-    } catch (error) {
-        alert('加载用户信息失败: ' + error.message);
-    }
+function showEditUserModal(userId) {
+    const user = findUser(userId);
+    if (!user) return warn('用户不存在，请刷新后重试');
+    userState.editId = Number(userId);
+    $('editUserName').value = user.username;
+    $('editUserRemark').value = user.remark || '';
+    $('editUserCustomSlug').value = user.custom_slug || '';
+    $('editUserCustomSlugEnabled').checked = Boolean(user.custom_slug_enabled);
+    $('editUserTrafficLimitGb').value = user.traffic_limit_gb || 0;
+    const templateSelect = $('editUserTemplate');
+    templateSelect.replaceChildren(new Option('使用默认模板', ''));
+    templateState.items.forEach(template => {
+        templateSelect.add(new Option(template.name, template.id, false, user.template_id === template.id));
+    });
+    openModal('editUserModal');
+}
+
+function syncCustomSlugEnabled() {
+    $('editUserCustomSlugEnabled').checked = Boolean(this.el.value.trim());
 }
 
 async function saveUserEdit() {
-    const username = document.getElementById('editUserName').value.trim();
-    const remark = document.getElementById('editUserRemark').value.trim();
-    const customSlug = document.getElementById('editUserCustomSlug').value.trim();
-    const customSlugEnabled = document.getElementById('editUserCustomSlugEnabled').checked;
-    const templateId = document.getElementById('editUserTemplate').value;
-    const traffic_limit_gb = Number(document.getElementById('editUserTrafficLimitGb').value || 0);
-    
-    if (!username) {
-        alert('名称不能为空');
-        return;
-    }
-    
-    if (customSlugEnabled && !customSlug) {
-        alert('请填写自定义链接后缀');
-        return;
-    }
-
-    // 验证自定义后缀格式
-    if (customSlug && !/^[a-zA-Z0-9_-]+$/.test(customSlug)) {
-        alert('自定义后缀只能包含字母、数字、下划线和中划线');
-        return;
-    }
-    
-    try {
-        const updateData = {
-            username, remark, traffic_limit_gb,
-            custom_slug: customSlug || null,
-            custom_slug_enabled: customSlugEnabled
-        };
-        if (templateId) {
-            updateData.template_id = parseInt(templateId);
-        }
-        
-        const response = await fetch(`/api/users/${currentEditUserId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updateData)
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('editUserModal');
-            loadUsers();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('修改失败: ' + error.message);
-    }
-}
-
-async function rotateSubscriptionLink(resource, id) {
-    if (!confirm('要更换订阅链接并撤销所有旧链接吗？客户端需要更新订阅地址。')) return;
-    try {
-        const response = await fetch(`/api/${resource}/${id}/regenerate-token`, { method: 'POST' });
-        const data = await response.json();
-        if (!response.ok || !data.success) throw new Error(data.message || '更换订阅链接失败');
-        if (resource === 'users') {
-            await loadUsers();
-        } else {
-            const url = `${window.location.origin}/sub/subscription/${data.token}`;
-            await copyToClipboard(url);
-            await loadSubscriptions();
-        }
-    } catch (error) {
-        alert(error.message);
-    }
+    const username = $('editUserName').value.trim();
+    const remark = $('editUserRemark').value.trim();
+    const customSlug = $('editUserCustomSlug').value.trim();
+    const customSlugEnabled = $('editUserCustomSlugEnabled').checked;
+    const templateId = $('editUserTemplate').value;
+    const traffic_limit_gb = Number($('editUserTrafficLimitGb').value || 0);
+    if (!username) return warn('名称不能为空');
+    if (customSlugEnabled && !customSlug) return warn('请填写自定义链接后缀');
+    if (customSlug && !/^[a-zA-Z0-9_-]+$/.test(customSlug)) return warn('自定义后缀只能包含字母、数字、下划线和中划线');
+    const body = {
+        username, remark, traffic_limit_gb,
+        custom_slug: customSlug || null,
+        custom_slug_enabled: customSlugEnabled
+    };
+    if (templateId) body.template_id = Number(templateId);
+    await api(`/api/users/${encodeURIComponent(userState.editId)}`, { method: 'PUT', body });
+    closeModal('editUserModal');
+    notify.success('用户信息已保存');
+    refresh(['users']);
 }
 
 async function toggleUserStatus(id, enabled) {
-    if (!enabled && !confirm('停用后客户端无法再下载订阅，专属 3x-ui 客户端会在同步时停用。已经下载的共享节点需要在对应后端撤销。')) return;
-    try {
-        const response = await fetch(`/api/users/${id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled })
+    if (!enabled) {
+        const ok = await confirmDialog({
+            title: '停用订阅',
+            message: '停用后客户端无法再下载订阅，专属 3x-ui 客户端会在同步时停用。已经下载的共享节点需要在对应后端撤销。',
+            confirmText: '停用',
+            danger: true
         });
-        
-        if (response.ok) {
-            loadUsers();
-        } else {
-            alert('操作失败');
-        }
-    } catch (error) {
-        alert('操作失败: ' + error.message);
+        if (!ok) return;
     }
+    await api(`/api/users/${encodeURIComponent(id)}`, { method: 'PUT', body: { enabled: Boolean(enabled) } });
+    notify.success(enabled ? '订阅已启用' : '订阅已停用');
+    refresh(['users']);
 }
 
 async function deleteUser(id) {
-    if (!confirm('确定要删除此用户吗？')) return;
-    
-    try {
-        const response = await fetch(`/api/users/${id}`, {
-            method: 'DELETE'
-        });
-        
-        if (response.ok) {
-            loadUsers();
-            loadStats();
-        } else {
-            alert('删除失败');
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
+    const ok = await confirmDialog({ title: '删除用户', message: '确定要删除此用户吗？', confirmText: '删除', danger: true });
+    if (!ok) return;
+    if (!await deleteWithForceFallback(`/api/users/${encodeURIComponent(id)}`, '删除用户')) return;
+    userState.expanded.delete(Number(id));
+    notify.success('用户已删除');
+    refresh(['users', 'stats', 'subscriptions', 'nodes']);
 }
 
-// ============ 节点分配 ============
+// ============ 用户订阅分配 ============
 
-async function showAssignSubscriptionsModal(userId, username) {
-    currentUserId = userId;
-    document.getElementById('assignUserName').textContent = username;
-    
-    // 获取用户当前订阅
-    const response = await fetch(`/api/users/${userId}/subscriptions`);
-    const userSubscriptions = await response.json();
-    const userSubIds = userSubscriptions.map(s => s.id);
-    
-    // 渲染订阅列表
-    const container = document.getElementById('subscriptionSelection');
-    container.innerHTML = '';
-    
-    allSubscriptions.forEach(sub => {
-        const div = document.createElement('div');
-        div.className = 'node-item';
-        div.innerHTML = `
-            <input type="checkbox" id="sub-${sub.id}" value="${sub.id}" 
-                   ${userSubIds.includes(sub.id) ? 'checked' : ''}>
-            <div class="node-item-info">
-                <div class="node-item-name">${sub.name}</div>
-                <div class="node-item-meta">${sub.node_count} 个节点 • 创建于 ${sub.created_at}</div>
-            </div>
-        `;
-        
-        div.addEventListener('click', (e) => {
-            if (e.target.tagName !== 'INPUT') {
-                const checkbox = div.querySelector('input');
-                checkbox.checked = !checkbox.checked;
-            }
+async function showAssignSubscriptionsModal(userId) {
+    const user = findUser(userId);
+    userState.currentId = Number(userId);
+    $('assignUserName').textContent = user ? user.username : '';
+    const container = $('subscriptionSelection');
+    containerState(container, 'loading', { message: '正在加载订阅分组…' });
+    openModal('assignSubscriptionsModal');
+
+    const ticket = seq.start('user-subscriptions');
+    try {
+        const userSubscriptions = await api(`/api/users/${encodeURIComponent(userId)}/subscriptions`, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        const selected = new Set((userSubscriptions || []).map(sub => Number(sub.id)));
+        if (!subState.items.length) {
+            containerState(container, 'empty', { message: '暂无订阅分组，请先在订阅管理中创建分组' });
+            return;
+        }
+        container.innerHTML = subState.items.map(sub => R.selectionItem({
+            value: sub.id,
+            checked: selected.has(Number(sub.id)),
+            title: sub.name,
+            meta: `${sub.node_count ?? 0} 个节点 • 创建于 ${sub.created_at || '-'}`,
+            idPrefix: 'assign-sub'
+        })).join('');
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        containerState(container, 'error', {
+            message: `加载失败：${error.message}`, retry: () => showAssignSubscriptionsModal(userId)
         });
-        
-        container.appendChild(div);
-    });
-    
-    document.getElementById('assignSubscriptionsModal').style.display = 'block';
+    }
 }
 
 async function saveUserSubscriptions() {
-    const checkboxes = document.querySelectorAll('#subscriptionSelection input[type="checkbox"]:checked');
-    const subscriptionIds = Array.from(checkboxes).map(cb => parseInt(cb.value));
-    
-    try {
-        const response = await fetch(`/api/users/${currentUserId}/subscriptions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ subscription_ids: subscriptionIds })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('assignSubscriptionsModal');
-            // 刷新所有相关数据
-            loadUsers();
-            loadSubscriptions();
-            loadNodes();
-        } else {
-            alert('保存失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    }
+    const subscriptionIds = Array.from(document.querySelectorAll('#subscriptionSelection input[type="checkbox"]:checked'))
+        .map(checkbox => Number(checkbox.value));
+    await api(`/api/users/${encodeURIComponent(userState.currentId)}/subscriptions`, {
+        method: 'POST', body: { subscription_ids: subscriptionIds }
+    });
+    closeModal('assignSubscriptionsModal');
+    notify.success('订阅分配已保存');
+    refresh(['users', 'subscriptions', 'nodes']);
 }
 
-// ============ 工具函数 ============
+// ============ 用户 3x-ui 节点管理弹窗 ============
 
 function userNodeDateTimeLocalFromMs(value) {
     const timestamp = Number(value || 0);
@@ -1126,11 +868,11 @@ function userNodeMsFromDateTimeLocal(value) {
 
 function resetUserNodeCreateForm() {
     const form = document.getElementById('userNodeCreateForm');
-    if (form) form.style.display = 'none';
-    userNodeCreateMode = 'existing';
-    userQuickAdvancedOpen = false;
-    userQuickAutoPort = 0;
-    delete xuiInboundEditorStates[USER_QUICK_INBOUND_PREFIX];
+    setVisible(form, false);
+    userState.createMode = 'existing';
+    userState.quickAdvancedOpen = false;
+    userState.quickAutoPort = 0;
+    delete xuiState.editors[USER_QUICK_INBOUND_PREFIX];
     [
         'userNodeCreateExpiry',
         'userXuiComment',
@@ -1167,31 +909,33 @@ function resetUserNodeCreateForm() {
     const quickEnable = document.getElementById('userQuickClientEnable');
     if (quickEnable) quickEnable.checked = true;
     const quickAdvanced = document.getElementById('userQuickAdvancedConfig');
-    if (quickAdvanced) quickAdvanced.style.display = 'none';
+    setVisible(quickAdvanced, false);
     const quickMount = document.getElementById(xuiInboundMountId(USER_QUICK_INBOUND_PREFIX));
     if (quickMount) quickMount.innerHTML = '';
     const quickAdvancedButton = document.getElementById('userQuickAdvancedToggle');
     if (quickAdvancedButton) quickAdvancedButton.textContent = '展开完整配置';
 }
 
-function toggleUserNodeCreateForm(forceOpen, mode = userNodeCreateMode || 'existing') {
+function toggleUserNodeCreateForm(forceOpen, mode = userState.createMode || 'existing') {
     const form = document.getElementById('userNodeCreateForm');
     if (!form) return;
-    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : form.style.display === 'none';
-    form.style.display = shouldOpen ? 'block' : 'none';
+    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : form.hidden;
+    setVisible(form, shouldOpen);
     if (shouldOpen) showUserNodeCreateMode(mode);
 }
 
 function showUserNodeCreateMode(mode) {
-    userNodeCreateMode = mode === 'quick' ? 'quick' : 'existing';
+    userState.createMode = mode === 'quick' ? 'quick' : 'existing';
     const existingSection = document.getElementById('userNodeExistingCreateSection');
     const quickSection = document.getElementById('userNodeQuickCreateSection');
-    if (existingSection) existingSection.style.display = userNodeCreateMode === 'existing' ? 'block' : 'none';
-    if (quickSection) quickSection.style.display = userNodeCreateMode === 'quick' ? 'block' : 'none';
+    setVisible(existingSection, userState.createMode === 'existing');
+    setVisible(quickSection, userState.createMode === 'quick');
     document.querySelectorAll('[data-user-node-create-mode]').forEach(button => {
-        button.classList.toggle('active', button.dataset.userNodeCreateMode === userNodeCreateMode);
+        const active = button.dataset.userNodeCreateMode === userState.createMode;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
     });
-    if (userNodeCreateMode === 'existing') {
+    if (userState.createMode === 'existing') {
         loadUserXuiBackendInbounds();
     } else {
         initUserQuickInboundForm();
@@ -1220,7 +964,7 @@ function renderUserXuiBackendOptions(backends, selectedBackendId) {
     const options = !backends.length
         ? '<option value="">暂无 3x-ui 后端</option>'
         : backends.map(backend => `
-        <option value="${backend.id}" ${Number(backend.id) === Number(selectedBackendId) ? 'selected' : ''}>
+        <option value="${esc(backend.id)}" ${Number(backend.id) === Number(selectedBackendId) ? 'selected' : ''}>
             ${escapeHtml(backend.name || `后端 ${backend.id}`)}
         </option>
     `).join('');
@@ -1234,11 +978,11 @@ function renderUserXuiInbounds(inbounds, inboundError = '') {
     const container = document.getElementById('userXuiInboundSelection');
     if (!container) return;
     if (inboundError) {
-        container.innerHTML = `<div class="empty-state">${escapeHtml(inboundError)}</div>`;
+        containerState(container, 'error', { message: inboundError, retry: loadUserXuiBackendInbounds });
         return;
     }
     if (!inbounds.length) {
-        container.innerHTML = '<div class="empty-state">暂无可用入站，请先在 3x-ui 后端创建入站节点。</div>';
+        containerState(container, 'empty', { message: '暂无可用入站，请先在 3x-ui 后端创建入站节点。' });
         return;
     }
     container.innerHTML = inbounds.map(inbound => {
@@ -1246,7 +990,7 @@ function renderUserXuiInbounds(inbounds, inboundError = '') {
         const reason = inbound.enable === false ? '入站未启用' : (inbound.unsupported_reason || '');
         return `
             <label class="user-node-card user-xui-inbound-card ${supported ? '' : 'disabled'}">
-                <input type="checkbox" class="user-xui-inbound-checkbox" value="${inbound.id}" ${supported ? '' : 'disabled'}>
+                <input type="checkbox" class="user-xui-inbound-checkbox" value="${esc(inbound.id)}" ${supported ? '' : 'disabled'}>
                 <span class="user-xui-inbound-main">
                     <strong>${escapeHtml(inbound.remark || `Inbound ${inbound.id}`)}</strong>
                     <small>${escapeHtml(String(inbound.protocol || '').toUpperCase())} · ${escapeHtml(inbound.network || 'tcp')} · ${escapeHtml(String(inbound.port || '-'))}</small>
@@ -1257,11 +1001,23 @@ function renderUserXuiInbounds(inbounds, inboundError = '') {
     }).join('');
 }
 
+function userXuiClientBadges(client) {
+    const statusBadge = client.last_error
+        ? `<span class="badge badge-danger">${escapeHtml(client.last_error)}</span>`
+        : `<span class="badge ${client.enabled ? 'badge-success' : 'badge-secondary'}">${client.enabled ? '启用' : '禁用'}</span>`;
+    const onlineBadge = client.online ? '<span class="badge badge-info">在线</span>' : '';
+    let inboundBadge = '';
+    if (client.inbound_enable === false) inboundBadge = '<span class="badge badge-secondary">入站禁用</span>';
+    else if (client.inbound_expired) inboundBadge = '<span class="badge badge-danger">入站过期</span>';
+    else if (client.inbound_exhausted) inboundBadge = '<span class="badge badge-danger">流量耗尽</span>';
+    return [statusBadge, onlineBadge, inboundBadge].filter(Boolean).join(' ');
+}
+
 function renderUserXuiClients(clients) {
     const container = document.getElementById('userNodeSelection');
     if (!container) return;
     if (!clients.length) {
-        container.innerHTML = '<div class="empty-state">该用户还没有 3x-ui 客户端。点击上方新增 3x-ui 客户端。</div>';
+        containerState(container, 'empty', { message: '该用户还没有 3x-ui 客户端。点击上方按钮为其创建。' });
         return;
     }
     container.innerHTML = clients.map(client => {
@@ -1269,23 +1025,12 @@ function renderUserXuiClients(clients) {
         const usage = `${formatBytes(client.traffic_used || 0)} / ${clientLimit ? formatBytes(clientLimit) : '不限'}`;
         const expiryValue = userNodeDateTimeLocalFromMs(client.expiry_time);
         const expiryText = userNodeExpiryLabel(client.expiry_time);
-        const statusBadge = client.last_error
-            ? `<span class="badge badge-danger">${escapeHtml(client.last_error)}</span>`
-            : `<span class="badge ${client.enabled ? 'badge-success' : 'badge-secondary'}">${client.enabled ? '启用' : '禁用'}</span>`;
-        const onlineBadge = client.online ? '<span class="badge badge-info">在线</span>' : '';
-        const inboundBadge = client.inbound_enable === false
-            ? '<span class="badge badge-secondary">入站禁用</span>'
-            : ((client.inbound_expired || client.inbound_exhausted)
-                ? `<span class="badge badge-danger">${client.inbound_expired ? '入站过期' : '流量耗尽'}</span>`
-                : '');
         return `
-            <div class="user-node-card selected" data-user-xui-client-id="${client.id}">
+            <div class="user-node-card selected" data-user-xui-client-id="${esc(client.id)}">
                 <div class="user-node-checkline">
                     <span>
                         <strong>${escapeHtml(client.display_name || client.inbound_name || client.client_email)}</strong>
-                        ${statusBadge}
-                        ${onlineBadge}
-                        ${inboundBadge}
+                        ${userXuiClientBadges(client)}
                         <small>${escapeHtml(client.backend_name)} · ${escapeHtml(client.inbound_name)} · ${escapeHtml(String(client.inbound_protocol || '').toUpperCase())}</small>
                         <small>${escapeHtml(client.client_email)} · ${escapeHtml(usage)} · ${escapeHtml(expiryText)}</small>
                     </span>
@@ -1297,15 +1042,15 @@ function renderUserXuiClients(clients) {
                     </label>
                     <label>
                         <span>客户端流量上限 GB</span>
-                        <input type="number" min="0" step="0.1" class="user-node-limit" value="${client.traffic_limit_gb ?? 0}">
+                        <input type="number" min="0" step="0.1" class="user-node-limit" value="${esc(client.traffic_limit_gb ?? 0)}">
                     </label>
                     <label>
                         <span>客户端到期</span>
-                        <input type="datetime-local" class="user-node-expiry" value="${expiryValue}">
+                        <input type="datetime-local" class="user-node-expiry" value="${esc(expiryValue)}">
                     </label>
                     <label>
                         <span>IP 限制</span>
-                        <input type="number" min="0" class="user-xui-limit-ip" value="${client.limit_ip || 0}">
+                        <input type="number" min="0" class="user-xui-limit-ip" value="${esc(client.limit_ip || 0)}">
                     </label>
                     <label>
                         <span>备注</span>
@@ -1317,15 +1062,15 @@ function renderUserXuiClients(clients) {
                     </label>
                 </div>
                 <div class="user-node-create-footer">
-                    <button class="btn btn-secondary btn-small" type="button" data-user-xui-save-button="${client.id}" onclick="updateUserXuiClient(${client.id})">保存到 3x-ui</button>
-                    <button class="btn btn-danger btn-small" type="button" onclick="deleteUserXuiClient(${client.id})">删除客户端</button>
+                    <button class="btn btn-secondary btn-small" type="button" data-user-xui-save-button="${esc(client.id)}" ${act('updateUserXuiClient', client.id)}>保存到 3x-ui</button>
+                    <button class="btn btn-danger btn-small" type="button" ${act('deleteUserXuiClient', client.id)}>删除客户端</button>
                 </div>
             </div>
         `;
     }).join('');
 }
 
-async function loadUserXuiClientData(userId = currentUserId, options = {}) {
+async function loadUserXuiClientData(userId = userState.currentId, options = {}) {
     if (!userId) return;
     const sync = options.sync === false ? 0 : 1;
     const includeInbounds = options.includeInbounds === true ? 1 : 0;
@@ -1335,30 +1080,40 @@ async function loadUserXuiClientData(userId = currentUserId, options = {}) {
         include_inbounds: String(includeInbounds)
     });
     if (backendId) params.set('backend_id', backendId);
-    const response = await fetch(`/api/users/${userId}/xui-clients?${params.toString()}`);
-    const data = await response.json();
-    if (!data.success) {
-        alert(data.message || '加载 3x-ui 客户端失败');
-        return;
+    const ticket = seq.start('user-xui-clients');
+    let data;
+    try {
+        data = await api(`/api/users/${encodeURIComponent(userId)}/xui-clients?${params}`, { signal: ticket.signal });
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        if (!userState.xui.clients.length) {
+            containerState(document.getElementById('userNodeSelection'), 'error', {
+                message: `加载 3x-ui 客户端失败：${error.message}`,
+                retry: () => loadUserXuiClientData(userId, options)
+            });
+            return;
+        }
+        throw error;
     }
+    if (!ticket.isCurrent() || Number(userId) !== Number(userState.currentId)) return;
     const responseIncludesInbounds = data.include_inbounds !== false;
-    currentUserXuiState = {
+    userState.xui = {
         clients: data.clients || [],
         backends: data.backends || [],
-        inbounds: responseIncludesInbounds ? (data.inbounds || []) : (currentUserXuiState.inbounds || []),
+        inbounds: responseIncludesInbounds ? (data.inbounds || []) : (userState.xui.inbounds || []),
         selectedBackendId: data.selected_backend_id || null
     };
-    renderUserXuiBackendOptions(currentUserXuiState.backends, currentUserXuiState.selectedBackendId);
+    renderUserXuiBackendOptions(userState.xui.backends, userState.xui.selectedBackendId);
     if (responseIncludesInbounds) {
-        renderUserXuiInbounds(currentUserXuiState.inbounds, data.inbound_error || '');
+        renderUserXuiInbounds(userState.xui.inbounds, data.inbound_error || '');
     }
-    renderUserXuiClients(currentUserXuiState.clients);
+    renderUserXuiClients(userState.xui.clients);
 }
 
 async function loadUserXuiBackendInbounds() {
-    if (!currentUserId) return;
+    if (!userState.currentId) return;
     const backendId = document.getElementById('userXuiBackendSelect')?.value || '';
-    await loadUserXuiClientData(currentUserId, { sync: false, backendId, includeInbounds: true });
+    await loadUserXuiClientData(userState.currentId, { sync: false, backendId, includeInbounds: true });
 }
 
 function userQuickTimestamp() {
@@ -1368,14 +1123,14 @@ function userQuickTimestamp() {
 }
 
 function userQuickDefaultInboundName() {
-    const username = currentUserNodeUsername || 'user';
+    const username = userState.currentName || 'user';
     return `${username}-${userQuickTimestamp()}`;
 }
 
 function selectedUserQuickBackendId() {
     return Number(
         document.getElementById('userQuickXuiBackendSelect')?.value
-        || currentUserXuiState.selectedBackendId
+        || userState.xui.selectedBackendId
         || xuiDefaultInboundBackendId()
         || 0
     );
@@ -1390,8 +1145,8 @@ function initUserQuickInboundForm(forceRender = false) {
 
     const portInput = document.getElementById('userQuickInboundPort');
     if (portInput && !portInput.value) {
-        userQuickAutoPort = randomXuiInboundPort(backendId);
-        portInput.value = String(userQuickAutoPort);
+        userState.quickAutoPort = randomXuiInboundPort(backendId);
+        portInput.value = String(userState.quickAutoPort);
     }
 
     const protocol = document.getElementById('userQuickInboundProtocol');
@@ -1403,7 +1158,7 @@ function initUserQuickInboundForm(forceRender = false) {
 
     const mount = document.getElementById(xuiInboundMountId(USER_QUICK_INBOUND_PREFIX));
     if (mount && (forceRender || !mount.innerHTML.trim())) {
-        xuiInboundEditorStates[USER_QUICK_INBOUND_PREFIX] = {
+        xuiState.editors[USER_QUICK_INBOUND_PREFIX] = {
             activeTab: 'base',
             mode: 'add',
             inbound: null,
@@ -1411,23 +1166,23 @@ function initUserQuickInboundForm(forceRender = false) {
         };
         renderXuiInboundEditor(USER_QUICK_INBOUND_PREFIX);
     } else {
-        xuiInboundEditorStates[USER_QUICK_INBOUND_PREFIX] = {
-            ...(xuiInboundEditorStates[USER_QUICK_INBOUND_PREFIX] || {}),
+        xuiState.editors[USER_QUICK_INBOUND_PREFIX] = {
+            ...(xuiState.editors[USER_QUICK_INBOUND_PREFIX] || {}),
             backendId
         };
     }
 
     syncUserQuickFieldsToEditor();
     const advanced = document.getElementById('userQuickAdvancedConfig');
-    if (advanced) advanced.style.display = userQuickAdvancedOpen ? 'block' : 'none';
+    setVisible(advanced, userState.quickAdvancedOpen);
 }
 
 function handleUserQuickBackendChange() {
     const backendId = selectedUserQuickBackendId();
     const portInput = document.getElementById('userQuickInboundPort');
-    if (portInput && (!portInput.value || Number(portInput.value) === Number(userQuickAutoPort || 0))) {
-        userQuickAutoPort = randomXuiInboundPort(backendId);
-        portInput.value = String(userQuickAutoPort);
+    if (portInput && (!portInput.value || Number(portInput.value) === Number(userState.quickAutoPort || 0))) {
+        userState.quickAutoPort = randomXuiInboundPort(backendId);
+        portInput.value = String(userState.quickAutoPort);
     }
     initUserQuickInboundForm(true);
 }
@@ -1435,22 +1190,22 @@ function handleUserQuickBackendChange() {
 function randomizeUserQuickInboundPort() {
     const backendId = selectedUserQuickBackendId();
     if (!backendId) {
-        alert('请先选择 3x-ui 后端');
+        warn('请先选择 3x-ui 后端');
         return;
     }
-    userQuickAutoPort = randomXuiInboundPort(backendId);
+    userState.quickAutoPort = randomXuiInboundPort(backendId);
     const portInput = document.getElementById('userQuickInboundPort');
-    if (portInput) portInput.value = String(userQuickAutoPort);
+    if (portInput) portInput.value = String(userState.quickAutoPort);
     syncUserQuickFieldsToEditor();
 }
 
 function toggleUserQuickFullConfig(forceOpen) {
-    userQuickAdvancedOpen = typeof forceOpen === 'boolean' ? forceOpen : !userQuickAdvancedOpen;
+    userState.quickAdvancedOpen = typeof forceOpen === 'boolean' ? forceOpen : !userState.quickAdvancedOpen;
     initUserQuickInboundForm();
     const advanced = document.getElementById('userQuickAdvancedConfig');
-    if (advanced) advanced.style.display = userQuickAdvancedOpen ? 'block' : 'none';
+    setVisible(advanced, userState.quickAdvancedOpen);
     const button = document.getElementById('userQuickAdvancedToggle');
-    if (button) button.textContent = userQuickAdvancedOpen ? '收起完整配置' : '展开完整配置';
+    if (button) button.textContent = userState.quickAdvancedOpen ? '收起完整配置' : '展开完整配置';
 }
 
 function syncUserQuickFieldsToEditor() {
@@ -1478,8 +1233,8 @@ function syncUserQuickFieldsToEditor() {
     const enableInput = xuiInboundField(prefix, 'Enable');
     if (enableInput) enableInput.checked = true;
 
-    xuiInboundEditorStates[prefix] = {
-        ...(xuiInboundEditorStates[prefix] || {}),
+    xuiState.editors[prefix] = {
+        ...(xuiState.editors[prefix] || {}),
         backendId
     };
     refreshXuiInboundEditor(prefix);
@@ -1495,29 +1250,28 @@ function validateUserQuickInboundPayload(payload) {
     const protocol = String(payload.protocol || '').toLowerCase();
     const network = String(payload.streamSettings?.network || 'tcp').toLowerCase();
     if (!USER_XUI_SUBSCRIPTION_PROTOCOLS.has(protocol)) {
-        alert(`协议 ${protocol || 'unknown'} 暂不支持生成用户订阅`);
+        warn(`协议 ${protocol || 'unknown'} 暂不支持生成用户订阅`);
         return false;
     }
     if (!USER_XUI_SUBSCRIPTION_NETWORKS.has(network)) {
-        alert(`传输 ${network || 'unknown'} 暂不支持生成用户订阅`);
+        warn(`传输 ${network || 'unknown'} 暂不支持生成用户订阅`);
         return false;
     }
     return true;
 }
 
 async function createInboundForCurrentUser() {
-    if (!currentUserId) return;
+    if (!userState.currentId) return;
     const backendId = selectedUserQuickBackendId();
     const inboundTotalGb = Number(document.getElementById('userQuickInboundTotalGb')?.value || 0);
     const limitIp = Number(document.getElementById('userQuickClientLimitIp')?.value || 0);
-    const submitButton = document.getElementById('userQuickCreateBtn');
 
     if (!backendId) {
-        alert('请选择 3x-ui 后端');
+        warn('请选择 3x-ui 后端');
         return;
     }
     if (inboundTotalGb < 0 || limitIp < 0) {
-        alert('数值不能小于 0');
+        warn('数值不能小于 0');
         return;
     }
 
@@ -1527,62 +1281,47 @@ async function createInboundForCurrentUser() {
     if (!payload || !payload.inbound_payload) return;
     if (!validateUserQuickInboundPayload(payload.inbound_payload)) return;
 
-    try {
-        if (submitButton) submitButton.disabled = true;
-        const response = await fetch(`/api/users/${currentUserId}/xui-clients/create-inbound`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                backend_id: backendId,
-                inbound_payload: payload.inbound_payload,
-                client: {
-                    limit_ip: limitIp,
-                    comment: document.getElementById('userQuickClientComment')?.value.trim() || '',
-                    enable: document.getElementById('userQuickClientEnable')?.checked !== false
-                }
-            })
-        });
-        const data = await response.json();
-        if (!data.success) {
-            alert('创建失败: ' + (data.message || '未知错误'));
-            return;
+    const userId = userState.currentId;
+    await api(`/api/users/${encodeURIComponent(userId)}/xui-clients/create-inbound`, {
+        method: 'POST',
+        body: {
+            backend_id: backendId,
+            inbound_payload: payload.inbound_payload,
+            client: {
+                limit_ip: limitIp,
+                comment: document.getElementById('userQuickClientComment')?.value.trim() || '',
+                enable: document.getElementById('userQuickClientEnable')?.checked !== false
+            }
         }
+    });
+    notify.success('入站已创建并挂到用户');
+    markModalClean('assignUserNodesModal');
 
-        resetUserNodeCreateForm();
-        await loadUserXuiClientData(currentUserId, { sync: false, backendId });
-        loadUsers();
-
-        delete xuiInboundGroups[String(backendId)];
-        delete xuiClientGroups[String(backendId)];
-        setCurrentXuiBackendId(backendId);
-        xuiExpandedInboundBackends.add(Number(backendId));
-        await loadXuiInbounds(backendId, { expand: true, withClients: false });
-        await loadXuiClients(backendId);
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    } finally {
-        if (submitButton) submitButton.disabled = false;
-    }
+    resetUserNodeCreateForm();
+    delete xuiState.inboundGroups[String(backendId)];
+    delete xuiState.clientGroups[String(backendId)];
+    setCurrentXuiBackendId(backendId);
+    xuiState.expanded.add(Number(backendId));
+    refresh(['users']);
+    await Promise.all([
+        loadUserXuiClientData(userId, { sync: false, backendId }),
+        loadXuiInbounds(backendId, { expand: true, withClients: false }),
+        loadXuiClients(backendId)
+    ]);
 }
 
 async function refreshUserXuiClients() {
-    if (!currentUserId) return;
-    try {
-        const response = await fetch(`/api/users/${currentUserId}/xui-clients/sync`, { method: 'POST' });
-        const data = await response.json();
-        if (!data.success) {
-            alert(data.message || '同步失败');
-            return;
-        }
-        await loadUserXuiClientData(currentUserId, { sync: false, includeInbounds: userNodeCreateMode === 'existing' });
-        loadUsers();
-    } catch (error) {
-        alert('同步失败: ' + error.message);
-    }
+    if (!userState.currentId) return;
+    const userId = userState.currentId;
+    await api(`/api/users/${encodeURIComponent(userId)}/xui-clients/sync`, { method: 'POST' });
+    notify.success('流量已同步');
+    markModalClean('assignUserNodesModal');
+    refresh(['users']);
+    await loadUserXuiClientData(userId, { sync: false, includeInbounds: userState.createMode === 'existing' });
 }
 
 async function createNodeForCurrentUser() {
-    if (!currentUserId) return;
+    if (!userState.currentId) return;
 
     const backendId = Number(document.getElementById('userXuiBackendSelect')?.value || 0);
     const inboundIds = Array.from(document.querySelectorAll('#userXuiInboundSelection .user-xui-inbound-checkbox:checked'))
@@ -1596,203 +1335,96 @@ async function createNodeForCurrentUser() {
     const comment = document.getElementById('userXuiComment').value.trim();
 
     if (!backendId) {
-        alert('请选择 3x-ui 后端');
+        warn('请选择 3x-ui 后端');
         return;
     }
     if (!inboundIds.length) {
-        alert('请选择至少一个入站');
+        warn('请选择至少一个入站');
         return;
     }
     if ((trafficLimitGb !== null && trafficLimitGb < 0) || limitIp < 0) {
-        alert('数值不能小于 0');
+        warn('数值不能小于 0');
         return;
     }
 
-    try {
-        const requestBody = {
-            backend_id: backendId,
-            inbound_ids: inboundIds,
-            limit_ip: limitIp,
-            comment,
-            enable: document.getElementById('userXuiEnable')?.checked !== false
-        };
-        if (trafficLimitGb !== null) requestBody.total_gb = trafficLimitGb;
-        if (expiryTime) requestBody.expiry_time = expiryTime;
-        if (resetValue !== '') requestBody.reset = Number(resetValue);
+    const requestBody = {
+        backend_id: backendId,
+        inbound_ids: inboundIds,
+        limit_ip: limitIp,
+        comment,
+        enable: document.getElementById('userXuiEnable')?.checked !== false
+    };
+    if (trafficLimitGb !== null) requestBody.total_gb = trafficLimitGb;
+    if (expiryTime) requestBody.expiry_time = expiryTime;
+    if (resetValue !== '') requestBody.reset = Number(resetValue);
 
-        const response = await fetch(`/api/users/${currentUserId}/xui-clients`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody)
-        });
-        const data = await response.json();
-        if (!data.success) {
-            alert('创建失败: ' + (data.message || '未知错误'));
-            return;
-        }
-
-        resetUserNodeCreateForm();
-        await loadUserXuiClientData(currentUserId, { sync: false, backendId });
-        loadUsers();
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
-}
-
-async function showAssignUserNodesModal(userId, username) {
-    currentUserId = userId;
-    currentUserNodeUsername = username || '';
-    document.getElementById('assignNodeUserName').textContent = username;
+    const userId = userState.currentId;
+    await api(`/api/users/${encodeURIComponent(userId)}/xui-clients`, { method: 'POST', body: requestBody });
+    notify.success('客户端已创建并挂到用户');
+    markModalClean('assignUserNodesModal');
     resetUserNodeCreateForm();
-    document.getElementById('assignUserNodesModal').style.display = 'block';
-    await loadUserXuiClientData(userId, { sync: false, includeInbounds: false });
+    refresh(['users']);
+    await loadUserXuiClientData(userId, { sync: false, backendId });
 }
 
-function toggleUserNodeRow(nodeId) {
-    return nodeId;
-}
 
-function clearUserNodeSelection() {
-    document.querySelectorAll('#userXuiInboundSelection .user-xui-inbound-checkbox').forEach(checkbox => {
-        checkbox.checked = false;
-    });
+async function showAssignUserNodesModal(userId) {
+    const user = findUser(userId);
+    userState.currentId = Number(userId);
+    userState.currentName = user ? user.username : '';
+    userState.xui = { clients: [], backends: [], inbounds: [], selectedBackendId: null };
+    document.getElementById('assignNodeUserName').textContent = userState.currentName;
+    resetUserNodeCreateForm();
+    containerState(document.getElementById('userNodeSelection'), 'loading', { message: '正在加载 3x-ui 客户端…' });
+    openModal('assignUserNodesModal');
+    await loadUserXuiClientData(userState.currentId, { sync: false, includeInbounds: false });
 }
 
 async function updateUserXuiClient(clientId) {
-    if (!currentUserId) {
-        alert('当前用户状态已失效，请重新打开管理节点窗口');
-        return;
-    }
-    const card = document.querySelector(`[data-user-xui-client-id="${clientId}"]`);
-    if (!card) {
-        alert('没有找到这个客户端卡片，请刷新后重试');
-        return;
-    }
-    const actionButton = card.querySelector(`[data-user-xui-save-button="${clientId}"]`);
-    const originalButtonText = actionButton?.textContent || '保存到 3x-ui';
+    if (!userState.currentId) return warn('当前用户状态已失效，请重新打开管理节点窗口');
+    const card = document.querySelector(`[data-user-xui-client-id="${CSS.escape(String(clientId))}"]`);
+    if (!card) return warn('没有找到这个客户端卡片，请刷新后重试');
     const trafficLimitGb = Number(card.querySelector('.user-node-limit')?.value || 0);
     const limitIp = Number(card.querySelector('.user-xui-limit-ip')?.value || 0);
-    if (trafficLimitGb < 0 || limitIp < 0) {
-        alert('数值不能小于 0');
-        return;
-    }
-    try {
-        if (actionButton) {
-            actionButton.disabled = true;
-            actionButton.textContent = '保存中...';
+    if (trafficLimitGb < 0 || limitIp < 0) return warn('数值不能小于 0');
+
+    const userId = userState.currentId;
+    await api(`/api/users/${encodeURIComponent(userId)}/xui-clients/${encodeURIComponent(clientId)}`, {
+        method: 'PUT',
+        body: {
+            total_gb: trafficLimitGb,
+            expiry_time: userNodeMsFromDateTimeLocal(card.querySelector('.user-node-expiry')?.value || ''),
+            limit_ip: limitIp,
+            comment: card.querySelector('.user-xui-comment')?.value.trim() || '',
+            display_name: card.querySelector('.user-xui-display-name')?.value.trim() || '',
+            enable: card.querySelector('.user-xui-enable')?.checked === true
         }
-        const response = await fetch(`/api/users/${currentUserId}/xui-clients/${clientId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                total_gb: trafficLimitGb,
-                expiry_time: userNodeMsFromDateTimeLocal(card.querySelector('.user-node-expiry')?.value || ''),
-                limit_ip: limitIp,
-                comment: card.querySelector('.user-xui-comment')?.value.trim() || '',
-                display_name: card.querySelector('.user-xui-display-name')?.value.trim() || '',
-                enable: card.querySelector('.user-xui-enable')?.checked === true
-            })
-        });
-        let data;
-        try {
-            data = await response.json();
-        } catch (parseError) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText || '响应不是 JSON'}`);
-        }
-        if (!response.ok || !data.success) {
-            alert('保存失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        const backendId = currentUserXuiState.clients.find(client => Number(client.id) === Number(clientId))?.backend_id || '';
-        await loadUserXuiClientData(currentUserId, { sync: false, backendId });
-        loadUsers();
-        alert('保存成功');
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    } finally {
-        if (actionButton) {
-            actionButton.disabled = false;
-            actionButton.textContent = originalButtonText;
-        }
-    }
+    });
+    notify.success('已保存到 3x-ui');
+    markModalClean('assignUserNodesModal');
+    const backendId = userState.xui.clients.find(client => Number(client.id) === Number(clientId))?.backend_id || '';
+    refresh(['users']);
+    await loadUserXuiClientData(userId, { sync: false, backendId });
 }
 
 async function deleteUserXuiClient(clientId) {
-    if (!currentUserId) return;
-    if (!confirm('确认从 3x-ui 删除这个用户的客户端吗？')) return;
-    try {
-        const response = await fetch(`/api/users/${currentUserId}/xui-clients/${clientId}`, { method: 'DELETE' });
-        const data = await response.json();
-        if (!data.success) {
-            alert('删除失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        await loadUserXuiClientData(currentUserId, { sync: false });
-        loadUsers();
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
+    if (!userState.currentId) return;
+    const ok = await confirmDialog({
+        title: '删除客户端', message: '确认从 3x-ui 删除这个用户的客户端吗？', confirmText: '删除', danger: true
+    });
+    if (!ok) return;
+    const userId = userState.currentId;
+    const deleted = await deleteWithForceFallback(
+        `/api/users/${encodeURIComponent(userId)}/xui-clients/${encodeURIComponent(clientId)}`, '删除客户端'
+    );
+    if (!deleted) return;
+    notify.success('客户端已删除');
+    markModalClean('assignUserNodesModal');
+    refresh(['users']);
+    await loadUserXuiClientData(userId, { sync: false });
 }
 
-async function saveUserNodes() {
-    closeModal('assignUserNodesModal');
-}
-
-function closeModal(modalId) {
-    document.getElementById(modalId).style.display = 'none';
-}
-
-function truncateUrl(url, maxLength = 50) {
-    if (url.length <= maxLength) return url;
-    return url.substring(0, maxLength) + '...';
-}
-
-async function copyToClipboard(text) {
-    try {
-        await navigator.clipboard.writeText(text);
-    } catch (error) {
-        // 降级方案
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-    }
-}
-
-// ============ 3x-ui 后端对接 ============
-
-function escapeHtml(value) {
-    return String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-function escapeJs(value) {
-    return String(value ?? '')
-        .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'")
-        .replace(/\n/g, '\\n')
-        .replace(/\r/g, '');
-}
-
-function formatBytes(bytes) {
-    const value = Number(bytes || 0);
-    if (!value) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    let size = Math.abs(value);
-    let index = 0;
-    while (size >= 1024 && index < units.length - 1) {
-        size /= 1024;
-        index += 1;
-    }
-    const formatted = size >= 100 || index === 0 ? size.toFixed(0) : size.toFixed(1);
-    return `${value < 0 ? '-' : ''}${formatted} ${units[index]}`;
-}
+// ============ 3x-ui 格式化工具 ============
 
 function normalizeXuiTimestamp(value) {
     const timestamp = Number(value || 0);
@@ -1827,107 +1459,33 @@ function getSelectedNumberValues(selectId) {
     return Array.from(select.selectedOptions).map(option => Number(option.value)).filter(Boolean);
 }
 
-function setXuiTableMessage(tableId, colspan, message) {
-    const tbody = document.querySelector(`#${tableId} tbody`);
-    if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="${colspan}" style="text-align: center; color: #999;">${escapeHtml(message)}</td></tr>`;
-    } else if (tableId === 'xui-inbounds-table') {
-        setXuiInboundGroupsMessage(message);
-    }
-}
-
 function toggleXuiAuthFields() {
     const authMode = document.getElementById('xuiAuthMode').value;
-    document.getElementById('xuiTokenFields').style.display = authMode === 'token' ? 'block' : 'none';
-    document.getElementById('xuiPasswordFields').style.display = authMode === 'password' ? 'block' : 'none';
+    setVisible(document.getElementById('xuiTokenFields'), authMode === 'token');
+    setVisible(document.getElementById('xuiPasswordFields'), authMode === 'password');
 }
 
 function getStoredXuiBackendId() {
-    const stored = localStorage.getItem('xuiBackendId');
-    return stored ? Number(stored) : null;
+    try {
+        const stored = localStorage.getItem('xuiBackendId');
+        return stored ? Number(stored) : null;
+    } catch (error) {
+        return null;
+    }
 }
 
 function setCurrentXuiBackendId(backendId) {
-    currentXuiBackendId = backendId ? Number(backendId) : null;
-    if (currentXuiBackendId) {
-        localStorage.setItem('xuiBackendId', String(currentXuiBackendId));
-    } else {
-        localStorage.removeItem('xuiBackendId');
+    xuiState.currentBackendId = backendId ? Number(backendId) : null;
+    try {
+        if (xuiState.currentBackendId) localStorage.setItem('xuiBackendId', String(xuiState.currentBackendId));
+        else localStorage.removeItem('xuiBackendId');
+    } catch (error) {
+        // 存储不可用时仅保留内存状态
     }
 }
 
 function getCurrentXuiBackend() {
-    return xuiBackends.find(backend => Number(backend.id) === Number(currentXuiBackendId)) || null;
-}
-
-function removeXuiBackendToolbar() {
-    document.querySelectorAll('.xui-backend-toolbar').forEach(toolbar => toolbar.remove());
-}
-
-function renderXuiBackendCards() {
-    const container = document.getElementById('xui-backend-cards');
-    if (!container) return;
-    container.innerHTML = '';
-
-    if (!xuiBackends.length) {
-        container.innerHTML = '<div class="xui-empty-state">暂无后端，点击右上角新增后端</div>';
-        return;
-    }
-
-    xuiBackends.forEach(backend => {
-        const status = xuiBackendStatuses[backend.id] || {};
-        const statusData = status.status || {};
-        const cpu = getXuiCpuPercent(statusData);
-        const mem = getXuiUsagePercent(statusData.mem);
-        const disk = getXuiUsagePercent(statusData.disk);
-        const net = statusData.netIO || statusData.netIo || {};
-        const isCurrent = Number(backend.id) === Number(currentXuiBackendId);
-        const stateClass = !backend.configured ? 'badge-secondary' : status.online ? 'badge-success' : status.loaded ? 'badge-danger' : 'badge-info';
-        const stateText = !backend.configured ? '未配置' : status.online ? '在线' : status.loaded ? '离线' : '检测中';
-
-        const card = document.createElement('div');
-        card.className = `xui-backend-card${isCurrent ? ' active' : ''}`;
-        card.onclick = () => selectXuiBackend(backend.id);
-        card.innerHTML = `
-            <div class="xui-card-header">
-                <div class="xui-card-icon">🔌</div>
-                <div class="xui-card-title">
-                    <strong>${escapeHtml(backend.name || ('后端 ' + backend.id))}</strong>
-                    <span>${escapeHtml(backend.base_url || '未填写地址')}</span>
-                    <span>订阅地址：${escapeHtml(backend.public_host || '自动提取')}</span>
-                </div>
-                <span class="badge ${stateClass}">${stateText}</span>
-            </div>
-            <div class="xui-card-metrics">
-                ${renderXuiRing('CPU', cpu, `${cpu.toFixed(1)}%`)}
-                ${renderXuiRing('RAM', mem, formatMemoryText(statusData.mem))}
-                ${renderXuiRing('Disk', disk, formatMemoryText(statusData.disk))}
-            </div>
-            <div class="xui-card-lines">
-                <div><span>网络</span><strong><span class="xui-up">↑ ${formatBytes(net.up || 0)}/s</span> <span class="xui-down">↓ ${formatBytes(net.down || 0)}/s</span></strong></div>
-                <div><span>Xray</span><strong>${escapeHtml(statusData.xray?.state || '-')}</strong></div>
-                <div><span>认证</span><strong>${backend.auth_mode === 'password' ? '用户名密码' : 'API Token'}</strong></div>
-            </div>
-            <div class="xui-card-actions" onclick="event.stopPropagation()">
-                <button class="btn btn-secondary btn-small" onclick="showXuiBackendModal(${backend.id})">编辑</button>
-                <button class="btn btn-info btn-small" onclick="testXuiBackendCard(${backend.id})">测试</button>
-                <button class="btn btn-danger btn-small" onclick="deleteXuiBackend(${backend.id})">删除</button>
-            </div>
-        `;
-        container.appendChild(card);
-    });
-
-}
-
-function renderXuiRing(label, percent, subText) {
-    const value = Math.max(0, Math.min(100, Number(percent || 0)));
-    return `
-        <div class="xui-ring" style="--value:${value};">
-            <div class="xui-ring-circle"><span>${Math.round(value)}%</span></div>
-            <strong>${label}</strong>
-            <small>${escapeHtml(subText || '')}</small>
-        </div>
-    `;
+    return xuiState.backends.find(backend => Number(backend.id) === Number(xuiState.currentBackendId)) || null;
 }
 
 function getXuiCpuPercent(status) {
@@ -1944,158 +1502,273 @@ function formatMemoryText(metric) {
     return `${formatBytes(metric.current || 0)} / ${formatBytes(metric.total || 0)}`;
 }
 
-function fillXuiSettingsForm(settings) {
-    xuiSettings = settings || {};
-    document.getElementById('xuiBackendName').value = xuiSettings.name || '';
-    document.getElementById('xuiBaseUrl').value = xuiSettings.base_url || '';
-    document.getElementById('xuiPublicHost').value = xuiSettings.public_host || '';
-    document.getElementById('xuiAuthMode').value = xuiSettings.auth_mode || 'token';
-    document.getElementById('xuiUsername').value = xuiSettings.username || '';
-    document.getElementById('xuiApiToken').value = '';
-    document.getElementById('xuiPassword').value = '';
-    document.getElementById('xuiVerifySsl').checked = xuiSettings.verify_ssl !== false;
-    document.getElementById('xuiTimeout').value = xuiSettings.timeout || 15;
-    toggleXuiAuthFields();
-
-    const hint = document.getElementById('xuiConfigHint');
-    if (!xuiSettings.id) {
-        if (hint) hint.textContent = '请先新增一个 3x-ui 后端。';
-        return;
-    }
-
-    const secretText = xuiSettings.auth_mode === 'password'
-        ? (xuiSettings.has_password ? '已保存密码' : '未保存密码')
-        : (xuiSettings.has_api_token ? '已保存 API Token' : '未保存 API Token');
-    if (hint) {
-        hint.textContent = xuiSettings.updated_at
-            ? `${secretText}，最后更新：${xuiSettings.updated_at}`
-            : secretText;
-    }
+function setXuiBackendTestHint(message, state = 'idle') {
+    const hint = document.getElementById('xuiBackendTestHint');
+    if (!hint) return;
+    hint.className = `xui-test-hint ${state}`;
+    hint.textContent = message;
 }
+
+function formatXuiBackendTestError(message) {
+    const text = String(message || '连接失败，请检查配置。');
+    if (/CERTIFICATE_VERIFY_FAILED|SSLCertVerificationError|self-signed|证书校验失败|自签/i.test(text)) {
+        return 'HTTPS 证书校验失败。这个后端使用自签证书时，请关闭 HTTPS 证书验证后重新测试连接。';
+    }
+    return text;
+}
+
+
+// ============ 3x-ui 后端：加载、状态轮询（15s，原地更新指标） ============
 
 function isXuiTabActive() {
-    const tab = document.getElementById('xui-tab');
-    return !!tab && tab.classList.contains('active');
+    return Boolean(document.getElementById('xui-tab')?.classList.contains('active'));
 }
 
-function updateXuiAutoRefreshLabel() {
+const xuiPoller = createPoller({
+    task: () => refreshXuiStatuses(),
+    interval: XUI_STATUS_REFRESH_MS,
+    isActive: () => isXuiTabActive() && !document.hidden
+});
+
+function findXuiBackend(backendId) {
+    return xuiState.backends.find(backend => Number(backend.id) === Number(backendId)) || null;
 }
 
-function startXuiStatusAutoRefresh() {
-    if (xuiStatusRefreshTimer) return;
-    xuiStatusRefreshTimer = window.setInterval(refreshXuiBackendStatusesAuto, XUI_STATUS_REFRESH_MS);
-    updateXuiAutoRefreshLabel();
+/** 将 data-usage-percent / data-ring-value 等动态尺寸通过 CSSOM 应用（不使用内联 style 字符串）。 */
+function applyDynamicStyles(root) {
+    root.querySelectorAll('[data-usage-percent]').forEach(node => {
+        node.style.width = `${Math.max(0, Math.min(100, Number(node.dataset.usagePercent) || 0))}%`;
+    });
 }
 
-function stopXuiStatusAutoRefresh() {
-    if (xuiStatusRefreshTimer) {
-        window.clearInterval(xuiStatusRefreshTimer);
-        xuiStatusRefreshTimer = null;
-    }
-    updateXuiAutoRefreshLabel();
+function setNodeText(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
 }
 
-function syncXuiStatusAutoRefresh() {
-    if (isXuiTabActive() && !document.hidden) {
-        startXuiStatusAutoRefresh();
-        refreshXuiBackendStatusesAuto();
-    } else {
-        stopXuiStatusAutoRefresh();
-    }
-}
-
-async function refreshXuiBackendStatusesAuto() {
-    if (!isXuiTabActive() || document.hidden || xuiStatusRefreshInFlight) return;
-    if (!xuiBackends.length) {
-        updateXuiAutoRefreshLabel();
-        return;
-    }
-
-    xuiStatusRefreshInFlight = true;
-    try {
-        await loadXuiBackendStatuses();
-        xuiLastStatusRefreshAt = new Date();
-    } finally {
-        xuiStatusRefreshInFlight = false;
-        updateXuiAutoRefreshLabel();
-    }
+async function loadXuiBackendList() {
+    const ticket = seq.start('xui-backends');
+    const data = await api('/api/xui/backends', { signal: ticket.signal });
+    if (!ticket.isCurrent()) return false;
+    xuiState.backends = Array.isArray(data?.backends) ? data.backends : [];
+    xuiState.loaded = true;
+    const knownIds = new Set(xuiState.backends.map(backend => String(backend.id)));
+    [xuiState.inboundGroups, xuiState.clientGroups, xuiState.statuses].forEach(map => {
+        Object.keys(map).forEach(key => { if (!knownIds.has(String(key))) delete map[key]; });
+    });
+    const storedId = getStoredXuiBackendId();
+    const selected = findXuiBackend(xuiState.currentBackendId) || findXuiBackend(storedId) || xuiState.backends[0] || null;
+    setCurrentXuiBackendId(selected ? selected.id : null);
+    return true;
 }
 
 async function loadXuiDashboard() {
-    try {
-        const response = await fetch('/api/xui/backends');
-        const data = await response.json();
-        xuiBackends = data.backends || [];
-
-        const storedId = getStoredXuiBackendId();
-        const selectedBackend = xuiBackends.find(backend => Number(backend.id) === Number(currentXuiBackendId))
-            || xuiBackends.find(backend => Number(backend.id) === Number(storedId))
-            || xuiBackends[0]
-            || null;
-        setCurrentXuiBackendId(selectedBackend ? selectedBackend.id : null);
-        syncCurrentXuiInboundsFromGroup();
-        syncCurrentXuiClientsFromGroup();
-        renderXuiBackendCards();
-        renderXuiInboundGroups();
-
-        await loadXuiBackendStatuses();
-        xuiLastStatusRefreshAt = new Date();
-        updateXuiAutoRefreshLabel();
-
-        if (!selectedBackend) {
-            updateXuiStatusOffline('请先新增一个 3x-ui 后端');
-            setXuiTableMessage('xui-inbounds-table', 8, '请先新增一个 3x-ui 后端');
-            renderXuiBackendCards();
-            return;
-        }
-
-        if (!selectedBackend.configured) {
-            updateXuiStatusOffline('当前后端还未配置完整');
-            renderXuiInboundGroups();
-            renderXuiBackendCards();
-            return;
-        }
-
-        await Promise.all([
-            loadXuiServerStatus(),
-            loadXuiInbounds(currentXuiBackendId, { withClients: false }),
-            loadXuiClients()
-        ]);
-    } catch (error) {
-        updateXuiStatusOffline(error.message);
-        setXuiTableMessage('xui-inbounds-table', 8, '加载 3x-ui 配置失败');
+    const cards = document.getElementById('xui-backend-cards');
+    const groups = document.getElementById('xui-inbound-groups');
+    if (!xuiState.loaded) {
+        containerState(cards, 'loading', { message: '正在加载 3x-ui 后端…', className: 'xui-empty-state' });
+        containerState(groups, 'loading', { message: '正在加载入站节点…', className: 'xui-empty-state' });
     }
-}
-
-async function loadXuiBackendStatuses() {
-    const configuredBackends = xuiBackends.filter(backend => backend.configured);
-    await Promise.all(configuredBackends.map(async backend => {
-        await fetchXuiBackendStatus(backend.id);
-    }));
+    try {
+        if (!await loadXuiBackendList()) return;
+    } catch (error) {
+        if (isAbortError(error)) return;
+        if (!xuiState.loaded) {
+            const retry = () => loadXuiDashboard();
+            const message = `加载 3x-ui 后端失败：${error.message}`;
+            containerState(cards, 'error', { message, retry, className: 'xui-empty-state' });
+            containerState(groups, 'error', { message, retry, className: 'xui-empty-state' });
+        } else {
+            reportError(error, '刷新 3x-ui 后端失败');
+        }
+        return;
+    }
     renderXuiBackendCards();
     renderXuiInboundGroups();
+    const backend = getCurrentXuiBackend();
+    const tasks = [refreshXuiStatuses()];
+    if (backend && backend.configured) {
+        tasks.push(loadXuiInbounds(backend.id, { withClients: false }), loadXuiClients(backend.id));
+    }
+    await Promise.all(tasks);
+    xuiPoller.sync(false);
+}
+
+/** 刷新所有已配置后端的状态；并发调用会复用同一个进行中的请求，绝不重叠。 */
+function refreshXuiStatuses() {
+    if (xuiState.statusInFlight) return xuiState.statusInFlight;
+    const configured = xuiState.backends.filter(backend => backend.configured);
+    xuiState.statusInFlight = Promise.all(configured.map(backend => fetchXuiBackendStatus(backend.id)))
+        .then(() => updateXuiStatusViews())
+        .finally(() => { xuiState.statusInFlight = null; });
+    return xuiState.statusInFlight;
 }
 
 async function fetchXuiBackendStatus(backendId) {
     try {
-        const response = await fetch(`/api/xui/server/status?backend_id=${encodeURIComponent(backendId)}`);
-        const data = await response.json();
-        xuiBackendStatuses[backendId] = {
-            loaded: true,
-            online: !!data.online,
-            status: data.status || {},
-            message: data.message || ''
+        const data = await api(`/api/xui/server/status?backend_id=${encodeURIComponent(backendId)}`);
+        xuiState.statuses[backendId] = {
+            loaded: true, online: Boolean(data?.online), status: data?.status || {}, message: data?.message || ''
         };
-        return xuiBackendStatuses[backendId];
     } catch (error) {
-        xuiBackendStatuses[backendId] = {
-            loaded: true,
-            online: false,
-            status: {},
-            message: error.message
-        };
-        return xuiBackendStatuses[backendId];
+        if (error.code === 'unauthorized') throw error;
+        xuiState.statuses[backendId] = { loaded: true, online: false, status: {}, message: error.message };
     }
+    return xuiState.statuses[backendId];
+}
+
+function xuiBackendStateBadge(backend) {
+    const status = xuiState.statuses[backend.id] || {};
+    if (!backend.configured) return { className: 'badge-secondary', text: '未配置' };
+    if (status.online) return { className: 'badge-success', text: '在线' };
+    if (status.loaded) return { className: 'badge-danger', text: '离线' };
+    return { className: 'badge-info', text: '检测中' };
+}
+
+function updateXuiStatusViews() {
+    document.querySelectorAll('#xui-backend-cards [data-backend-card]').forEach(card => {
+        const backend = findXuiBackend(card.dataset.backendCard);
+        if (backend) updateXuiCardMetrics(card, backend);
+    });
+    document.querySelectorAll('#xui-inbound-groups [data-backend-group]').forEach(item => {
+        const backend = findXuiBackend(item.dataset.backendGroup);
+        if (backend) updateXuiGroupStatusBadge(item, backend);
+    });
+}
+
+// ---- 后端卡片（按 id 复用 DOM，只在结构变化时重建）
+
+function xuiRingHtml(key, label) {
+    return `
+        <div class="xui-ring" data-ring="${esc(key)}">
+            <div class="xui-ring-circle"><span data-metric="${esc(key)}-percent">0%</span></div>
+            <strong>${esc(label)}</strong>
+            <small data-metric="${esc(key)}-text">-</small>
+        </div>
+    `;
+}
+
+function xuiBackendCardHtml(backend) {
+    return `
+        <div class="xui-card-header">
+            <div class="xui-card-icon" aria-hidden="true">🔌</div>
+            <div class="xui-card-title">
+                <strong>${esc(backend.name || `后端 ${backend.id}`)}</strong>
+                <span>${esc(backend.base_url || '未填写地址')}</span>
+                <span>订阅地址：${esc(backend.public_host || '自动提取')}</span>
+            </div>
+            <span class="badge" data-metric="state"></span>
+        </div>
+        <div class="xui-card-metrics">
+            ${xuiRingHtml('cpu', 'CPU')}
+            ${xuiRingHtml('mem', 'RAM')}
+            ${xuiRingHtml('disk', 'Disk')}
+        </div>
+        <div class="xui-card-lines">
+            <div><span>网络</span><strong><span class="xui-up" data-metric="up">↑ 0 B/s</span> <span class="xui-down" data-metric="down">↓ 0 B/s</span></strong></div>
+            <div><span>Xray</span><strong data-metric="xray">-</strong></div>
+            <div><span>认证</span><strong>${backend.auth_mode === 'password' ? '用户名密码' : 'API Token'}</strong></div>
+        </div>
+        <div class="xui-card-actions" data-action-boundary>
+            <button type="button" class="btn btn-secondary btn-small" ${act('showXuiBackendModal', backend.id)}>编辑</button>
+            <button type="button" class="btn btn-info btn-small" ${act('testXuiBackendCard', backend.id)}>测试</button>
+            <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiBackend', backend.id)}>删除</button>
+        </div>
+    `;
+}
+
+function setXuiRing(card, key, percent, subText) {
+    const value = Math.max(0, Math.min(100, Number(percent || 0)));
+    const ring = card.querySelector(`[data-ring="${key}"]`);
+    if (ring) ring.style.setProperty('--value', String(value));
+    setNodeText(card.querySelector(`[data-metric="${key}-percent"]`), `${Math.round(value)}%`);
+    setNodeText(card.querySelector(`[data-metric="${key}-text"]`), subText || '');
+}
+
+function updateXuiCardMetrics(card, backend) {
+    const status = xuiState.statuses[backend.id] || {};
+    const statusData = status.status || {};
+    const cpu = getXuiCpuPercent(statusData);
+    const net = statusData.netIO || statusData.netIo || {};
+    const badge = card.querySelector('[data-metric="state"]');
+    const state = xuiBackendStateBadge(backend);
+    if (badge) {
+        const className = `badge ${state.className}`;
+        if (badge.className !== className) badge.className = className;
+        setNodeText(badge, state.text);
+        badge.title = status.message || '';
+    }
+    setXuiRing(card, 'cpu', cpu, `${cpu.toFixed(1)}%`);
+    setXuiRing(card, 'mem', getXuiUsagePercent(statusData.mem), formatMemoryText(statusData.mem));
+    setXuiRing(card, 'disk', getXuiUsagePercent(statusData.disk), formatMemoryText(statusData.disk));
+    setNodeText(card.querySelector('[data-metric="up"]'), `↑ ${formatBytes(net.up || 0)}/s`);
+    setNodeText(card.querySelector('[data-metric="down"]'), `↓ ${formatBytes(net.down || 0)}/s`);
+    setNodeText(card.querySelector('[data-metric="xray"]'), String(statusData.xray?.state || '-'));
+}
+
+function renderXuiBackendCards() {
+    const container = document.getElementById('xui-backend-cards');
+    if (!container) return;
+    if (!xuiState.backends.length) {
+        containerState(container, 'empty', { message: '暂无后端，点击右上角“新增后端”添加', className: 'xui-empty-state' });
+        return;
+    }
+    const existing = new Map(Array.from(container.querySelectorAll(':scope > [data-backend-card]'))
+        .map(card => [card.dataset.backendCard, card]));
+    Array.from(container.children).forEach(child => {
+        if (!child.matches('[data-backend-card]')) child.remove();
+    });
+    xuiState.backends.forEach((backend, index) => {
+        const key = String(backend.id);
+        const html = xuiBackendCardHtml(backend);
+        let card = existing.get(key);
+        existing.delete(key);
+        if (!card) {
+            card = document.createElement('div');
+            card.dataset.backendCard = key;
+            card.dataset.action = 'selectXuiBackend';
+            card.dataset.args = JSON.stringify([backend.id]);
+        }
+        if (card._html !== html) {
+            setHtmlPreservingFocus(card, html);
+            card._html = html;
+        }
+        const isCurrent = Number(backend.id) === Number(xuiState.currentBackendId);
+        card.className = `xui-backend-card${isCurrent ? ' active' : ''}`;
+        if (isCurrent) card.setAttribute('aria-current', 'true');
+        else card.removeAttribute('aria-current');
+        if (container.children[index] !== card) container.insertBefore(card, container.children[index] || null);
+        updateXuiCardMetrics(card, backend);
+    });
+    existing.forEach(card => card.remove());
+}
+
+async function selectXuiBackend(backendId) {
+    if (Number(backendId) === Number(xuiState.currentBackendId)) return;
+    setCurrentXuiBackendId(backendId || null);
+    renderXuiBackendCards();
+    renderXuiInboundGroups();
+    const backend = getCurrentXuiBackend();
+    if (!backend || !backend.configured) return;
+    await Promise.all([
+        loadXuiInbounds(backend.id, { withClients: false }),
+        loadXuiClients(backend.id)
+    ]);
+}
+
+// ---- 后端新增/编辑弹窗
+
+function fillXuiSettingsForm(settings) {
+    const values = settings || {};
+    document.getElementById('xuiBackendName').value = values.name || '';
+    document.getElementById('xuiBaseUrl').value = values.base_url || '';
+    document.getElementById('xuiPublicHost').value = values.public_host || '';
+    document.getElementById('xuiAuthMode').value = values.auth_mode || 'token';
+    document.getElementById('xuiUsername').value = values.username || '';
+    document.getElementById('xuiApiToken').value = '';
+    document.getElementById('xuiPassword').value = '';
+    document.getElementById('xuiVerifySsl').checked = values.verify_ssl !== false;
+    document.getElementById('xuiTimeout').value = values.timeout || 15;
+    toggleXuiAuthFields();
 }
 
 function collectXuiBackendPayload() {
@@ -2114,12 +1787,10 @@ function collectXuiBackendPayload() {
 
 function markXuiBackendDraftDirty() {
     const modal = document.getElementById('xuiBackendModal');
-    if (!modal || modal.style.display !== 'block') return;
-
-    xuiBackendDraftTested = false;
+    if (!modal || !modal.classList.contains('is-open')) return;
+    xuiState.draftTested = false;
     const confirmBtn = document.getElementById('xuiBackendConfirmBtn');
     if (confirmBtn) confirmBtn.disabled = true;
-
     const hint = document.getElementById('xuiBackendTestHint');
     if (hint && !hint.classList.contains('loading')) {
         setXuiBackendTestHint('配置已变更，请重新测试连接。', 'idle');
@@ -2127,17 +1798,8 @@ function markXuiBackendDraftDirty() {
 }
 
 function bindXuiBackendDraftDirtyHandlers() {
-    [
-        'xuiBackendName',
-        'xuiTimeout',
-        'xuiBaseUrl',
-        'xuiPublicHost',
-        'xuiAuthMode',
-        'xuiApiToken',
-        'xuiUsername',
-        'xuiPassword',
-        'xuiVerifySsl'
-    ].forEach(id => {
+    ['xuiBackendName', 'xuiTimeout', 'xuiBaseUrl', 'xuiPublicHost', 'xuiAuthMode', 'xuiApiToken',
+        'xuiUsername', 'xuiPassword', 'xuiVerifySsl'].forEach(id => {
         const element = document.getElementById(id);
         if (!element) return;
         const eventName = element.type === 'checkbox' || element.tagName === 'SELECT' ? 'change' : 'input';
@@ -2145,375 +1807,129 @@ function bindXuiBackendDraftDirtyHandlers() {
     });
 }
 
-function ensureXuiBackendSelected() {
-    if (!currentXuiBackendId) {
-        alert('请先选择或新增一个 3x-ui 后端');
-        return false;
-    }
-    return true;
-}
-
-async function selectXuiBackend(backendId) {
-    setCurrentXuiBackendId(backendId || null);
-    const backend = getCurrentXuiBackend();
-    syncCurrentXuiInboundsFromGroup();
-    syncCurrentXuiClientsFromGroup();
-    renderXuiBackendCards();
-    renderXuiInboundGroups();
-
-    if (!backend || !backend.configured) {
-        updateXuiStatusOffline(backend ? '当前后端还未配置完整' : '请先新增一个 3x-ui 后端');
-        renderXuiInboundGroups();
-        return;
-    }
-
-    await Promise.all([
-        loadXuiServerStatus(),
-        loadXuiInbounds(currentXuiBackendId, { withClients: false }),
-        loadXuiClients()
-    ]);
-}
-
 function showXuiBackendModal(backendId = null) {
-    const backend = backendId ? xuiBackends.find(item => Number(item.id) === Number(backendId)) : null;
-    xuiBackendModalMode = backend ? 'edit' : 'create';
-    xuiEditingBackendId = backend ? backend.id : null;
-    xuiBackendDraftTested = false;
-
+    const backend = backendId ? findXuiBackend(backendId) : null;
+    xuiState.modalMode = backend ? 'edit' : 'create';
+    xuiState.editingBackendId = backend ? backend.id : null;
+    xuiState.draftTested = false;
     document.getElementById('xuiBackendModalTitle').textContent = backend ? '编辑 3x-ui 后端' : '新增 3x-ui 后端';
-    fillXuiSettingsForm(backend || {
-        name: '',
-        base_url: '',
-        public_host: '',
-        auth_mode: 'token',
-        username: '',
-        verify_ssl: true,
-        timeout: 15
-    });
-    setXuiBackendTestHint('请先填写信息并测试连接。', 'idle');
-    document.getElementById('xuiBackendConfirmBtn').disabled = true;
-    document.getElementById('xuiBackendModal').style.display = 'block';
-}
-
-function setXuiBackendTestHint(message, state = 'idle') {
-    const hint = document.getElementById('xuiBackendTestHint');
-    if (!hint) return;
-    hint.className = `xui-test-hint ${state}`;
-    hint.textContent = message;
-}
-
-function formatXuiBackendTestError(message) {
-    const text = String(message || '连接失败，请检查配置。');
-    if (/CERTIFICATE_VERIFY_FAILED|SSLCertVerificationError|self-signed|证书校验失败|自签/i.test(text)) {
-        return 'HTTPS 证书校验失败。这个后端使用自签证书时，请关闭 HTTPS 证书验证后重新测试连接。';
+    fillXuiSettingsForm(backend || { auth_mode: 'token', verify_ssl: true, timeout: 15 });
+    let hint = '请先填写信息并测试连接。';
+    if (backend) {
+        const secret = backend.auth_mode === 'password'
+            ? (backend.has_password ? '已保存密码' : '未保存密码')
+            : (backend.has_api_token ? '已保存 API Token' : '未保存 API Token');
+        hint = `${secret}${backend.updated_at ? `，最后更新：${backend.updated_at}` : ''}。修改后请重新测试连接。`;
     }
-    return text;
+    setXuiBackendTestHint(hint, 'idle');
+    document.getElementById('xuiBackendConfirmBtn').disabled = true;
+    openModal('xuiBackendModal');
 }
 
 async function testXuiBackendDraft() {
     const payload = collectXuiBackendPayload();
-    if (xuiEditingBackendId) {
-        payload.backend_id = xuiEditingBackendId;
-    }
+    if (xuiState.editingBackendId) payload.backend_id = xuiState.editingBackendId;
+    if (!payload.name) return setXuiBackendTestHint('请填写后端名称。', 'error');
+    if (!payload.base_url) return setXuiBackendTestHint('请填写 3x-ui 面板地址。', 'error');
 
-    if (!payload.name) {
-        setXuiBackendTestHint('请填写后端名称。', 'error');
-        return;
-    }
-    if (!payload.base_url) {
-        setXuiBackendTestHint('请填写 3x-ui 面板地址。', 'error');
-        return;
-    }
-
-    xuiBackendDraftTested = false;
-    document.getElementById('xuiBackendConfirmBtn').disabled = true;
-    setXuiBackendTestHint('正在测试连接...', 'loading');
-
+    xuiState.draftTested = false;
+    const confirmBtn = document.getElementById('xuiBackendConfirmBtn');
+    confirmBtn.disabled = true;
+    setXuiBackendTestHint('正在测试连接…', 'loading');
     try {
-        const response = await fetch('/api/xui/backends/test-draft', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (data.success) {
-            xuiBackendDraftTested = true;
-            document.getElementById('xuiBackendConfirmBtn').disabled = false;
-            setXuiBackendTestHint('连接成功，可以确认保存。', 'success');
-            return;
-        }
-        setXuiBackendTestHint(formatXuiBackendTestError(data.message), 'error');
+        await api('/api/xui/backends/test-draft', { method: 'POST', body: payload });
+        xuiState.draftTested = true;
+        confirmBtn.disabled = false;
+        setXuiBackendTestHint('连接成功，可以确认保存。', 'success');
     } catch (error) {
-        setXuiBackendTestHint(formatXuiBackendTestError('连接失败: ' + error.message), 'error');
+        if (['unauthorized', 'csrf'].includes(error.code)) throw error;
+        setXuiBackendTestHint(formatXuiBackendTestError(`连接失败：${error.message}`), 'error');
     }
 }
 
 async function confirmXuiBackend() {
-    if (!xuiBackendDraftTested) {
-        alert('请先测试连接成功后再确认保存');
-        return;
-    }
-
-    if (xuiBackendModalMode === 'edit') {
-        await saveXuiBackend();
-    } else {
-        await createXuiBackend();
-    }
-}
-
-async function createXuiBackend() {
+    if (!xuiState.draftTested) return warn('请先测试连接成功后再确认保存');
     const payload = collectXuiBackendPayload();
+    if (!payload.name) return warn('请填写后端名称');
+    if (!payload.base_url) return warn('请填写 3x-ui 面板地址');
 
-    if (!payload.name) {
-        alert('请填写后端名称');
-        return;
-    }
-    if (!payload.base_url) {
-        alert('请填写 3x-ui 面板地址');
-        return;
-    }
-
-    try {
-        const response = await fetch('/api/xui/backends', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (!data.success) {
-            alert('新增失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        setCurrentXuiBackendId(data.backend.id);
-        closeModal('xuiBackendModal');
-        await loadXuiDashboard();
-    } catch (error) {
-        alert('新增失败: ' + error.message);
-    }
-}
-
-async function saveXuiBackend() {
-    const backendId = xuiEditingBackendId || currentXuiBackendId;
-    if (!backendId) {
-        alert('请先选择或新增一个 3x-ui 后端');
-        return;
-    }
-    const payload = collectXuiBackendPayload();
-
-    if (!payload.name) {
-        alert('请填写后端名称');
-        return;
-    }
-    if (!payload.base_url) {
-        alert('请填写 3x-ui 面板地址');
-        return;
-    }
-
-    try {
-        const response = await fetch(`/api/xui/backends/${backendId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (!data.success) {
-            alert('保存失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        delete xuiInboundGroups[String(backendId)];
-        delete xuiClientGroups[String(backendId)];
-        xuiExpandedInboundBackends.delete(Number(backendId));
+    if (xuiState.modalMode === 'edit') {
+        const backendId = xuiState.editingBackendId;
+        if (!backendId) return warn('请先选择或新增一个 3x-ui 后端');
+        await api(`/api/xui/backends/${encodeURIComponent(backendId)}`, { method: 'PUT', body: payload });
+        delete xuiState.inboundGroups[String(backendId)];
+        delete xuiState.clientGroups[String(backendId)];
+        xuiState.expanded.delete(Number(backendId));
         setCurrentXuiBackendId(backendId);
-        closeModal('xuiBackendModal');
-        await loadXuiDashboard();
-    } catch (error) {
-        alert('保存失败: ' + error.message);
+        notify.success('后端配置已保存');
+    } else {
+        const data = await api('/api/xui/backends', { method: 'POST', body: payload });
+        if (data?.backend?.id) setCurrentXuiBackendId(data.backend.id);
+        notify.success('后端已新增');
     }
-}
-
-async function saveXuiSettings() {
-    await saveXuiBackend();
-}
-
-async function deleteSelectedXuiBackend() {
-    if (!ensureXuiBackendSelected()) return;
-    await deleteXuiBackend(currentXuiBackendId);
+    closeModal('xuiBackendModal');
+    await loadXuiDashboard();
 }
 
 async function deleteXuiBackend(backendId) {
     const targetBackendId = Number(backendId);
     if (!targetBackendId) return;
-
-    const backend = xuiBackends.find(item => Number(item.id) === targetBackendId);
+    const backend = findXuiBackend(targetBackendId);
     const name = backend ? (backend.name || `后端 ${targetBackendId}`) : `后端 ${targetBackendId}`;
-    if (!confirm(`确定要删除 3x-ui 后端“${name}”吗？本操作只删除本系统里的连接配置，不会删除远程 3x-ui 数据。`)) return;
-
-    try {
-        const response = await fetch(`/api/xui/backends/${targetBackendId}`, { method: 'DELETE' });
-        const data = await response.json();
-        if (data.success) {
-            delete xuiBackendStatuses[targetBackendId];
-            delete xuiInboundGroups[String(targetBackendId)];
-            delete xuiClientGroups[String(targetBackendId)];
-            xuiExpandedInboundBackends.delete(targetBackendId);
-            if (Number(currentXuiBackendId) === targetBackendId) {
-                setCurrentXuiBackendId(null);
-            }
-            await loadXuiDashboard();
-        } else {
-            alert('删除失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
+    const ok = await confirmDialog({
+        title: '删除 3x-ui 后端',
+        message: `确定要删除 3x-ui 后端“${name}”吗？本操作只删除本系统里的连接配置，不会删除远程 3x-ui 数据。`,
+        confirmText: '删除',
+        danger: true
+    });
+    if (!ok) return;
+    showResponseWarning(await api(`/api/xui/backends/${targetBackendId}`, { method: 'DELETE' }));
+    delete xuiState.statuses[targetBackendId];
+    delete xuiState.inboundGroups[String(targetBackendId)];
+    delete xuiState.clientGroups[String(targetBackendId)];
+    xuiState.expanded.delete(targetBackendId);
+    if (Number(xuiState.currentBackendId) === targetBackendId) setCurrentXuiBackendId(null);
+    notify.success('后端已删除');
+    await loadXuiDashboard();
 }
 
 async function testXuiBackendCard(backendId) {
     const targetBackendId = Number(backendId);
-    const backend = xuiBackends.find(item => Number(item.id) === targetBackendId);
+    const backend = findXuiBackend(targetBackendId);
     if (!backend) return;
-
     if (!backend.configured) {
-        alert('请先编辑该后端，测试成功并确认保存。');
+        warn('请先编辑该后端，测试成功并确认保存。');
         showXuiBackendModal(targetBackendId);
         return;
     }
-
-    xuiBackendStatuses[targetBackendId] = {
-        loaded: false,
-        online: false,
-        status: {},
-        message: '检测中'
-    };
-    renderXuiBackendCards();
-
+    xuiState.statuses[targetBackendId] = { loaded: false, online: false, status: {}, message: '检测中' };
+    updateXuiStatusViews();
     const status = await fetchXuiBackendStatus(targetBackendId);
-    renderXuiBackendCards();
-
-    if (Number(currentXuiBackendId) === targetBackendId) {
-        if (status.online) {
-            updateXuiStatus({ success: true, online: true, status: status.status || {} });
-        } else {
-            updateXuiStatusOffline(status.message || '连接失败');
-        }
-    }
-
-    alert(status.online ? '3x-ui 连接成功' : `连接失败: ${status.message || '未知错误'}`);
+    updateXuiStatusViews();
+    if (status.online) notify.success('3x-ui 连接成功');
+    else notify.error(`连接失败：${status.message || '未知错误'}`);
 }
 
-async function testXuiConnection() {
-    if (!ensureXuiBackendSelected()) return;
-
-    try {
-        const response = await fetch(`/api/xui/backends/${currentXuiBackendId}/test`, { method: 'POST' });
-        const data = await response.json();
-        if (data.success) {
-            updateXuiStatus({ success: true, online: true, status: data.status || {} });
-            alert('✅ 3x-ui 连接成功');
-        } else {
-            updateXuiStatusOffline(data.message || '连接失败');
-            alert('❌ ' + (data.message || '连接失败'));
-        }
-    } catch (error) {
-        updateXuiStatusOffline(error.message);
-        alert('连接失败: ' + error.message);
-    }
-}
-
-function updateXuiStatusOffline(message) {
-    if (currentXuiBackendId) {
-        xuiBackendStatuses[currentXuiBackendId] = {
-            loaded: true,
-            online: false,
-            status: {},
-            message: message || ''
-        };
-    }
-
-    const onlineEl = document.getElementById('xui-online-state');
-    const cpuEl = document.getElementById('xui-cpu-load');
-    const memoryEl = document.getElementById('xui-memory-usage');
-    const xrayEl = document.getElementById('xui-xray-state');
-    if (onlineEl) {
-        onlineEl.textContent = '离线';
-        onlineEl.title = message || '';
-    }
-    if (cpuEl) cpuEl.textContent = '-';
-    if (memoryEl) memoryEl.textContent = '-';
-    if (xrayEl) xrayEl.textContent = '-';
-
-    renderXuiBackendCards();
-    renderXuiInboundGroups();
-}
-
-function updateXuiStatus(data) {
-    if (!data.success || !data.online) {
-        updateXuiStatusOffline(data.message || '离线');
-        return;
-    }
-
-    const status = data.status || {};
-    const load = status.load || {};
-    const memory = status.mem || {};
-    const xray = status.xray || {};
-    const cpu = Number(status.cpu || 0);
-    const loadText = load.load1 !== undefined ? ` / ${Number(load.load1).toFixed(2)}` : '';
-    const memoryPercent = memory.total ? Math.round((memory.current || 0) / memory.total * 100) : 0;
-
-    if (currentXuiBackendId) {
-        xuiBackendStatuses[currentXuiBackendId] = {
-            loaded: true,
-            online: true,
-            status,
-            message: ''
-        };
-    }
-
-    const onlineEl = document.getElementById('xui-online-state');
-    const cpuEl = document.getElementById('xui-cpu-load');
-    const memoryEl = document.getElementById('xui-memory-usage');
-    const xrayEl = document.getElementById('xui-xray-state');
-    if (onlineEl) {
-        onlineEl.textContent = '在线';
-        onlineEl.title = '';
-    }
-    if (cpuEl) cpuEl.textContent = `${cpu.toFixed(1)}%${loadText}`;
-    if (memoryEl) memoryEl.textContent = memory.total ? `${memoryPercent}%` : '-';
-    if (xrayEl) xrayEl.textContent = xray.state || '-';
-
-    renderXuiBackendCards();
-    renderXuiInboundGroups();
-}
-
-function xuiBackendQuery() {
-    return xuiBackendQueryFor(currentXuiBackendId);
-}
-
-async function loadXuiServerStatus() {
-    const response = await fetch(`/api/xui/server/status?${xuiBackendQuery()}`);
-    const data = await response.json();
-    updateXuiStatus(data);
-}
+// ============ 3x-ui 入站与客户端分组（按后端原地更新） ============
 
 function xuiBackendQueryFor(backendId) {
-    const targetBackendId = backendId || currentXuiBackendId;
-    if (!targetBackendId) {
-        throw new Error('请先选择一个 3x-ui 后端');
-    }
+    const targetBackendId = backendId || xuiState.currentBackendId;
+    if (!targetBackendId) throw new Error('请先选择一个 3x-ui 后端');
     return `backend_id=${encodeURIComponent(targetBackendId)}`;
+}
+
+function ensureXuiBackendSelected() {
+    if (!xuiState.currentBackendId) {
+        warn('请先选择或新增一个 3x-ui 后端');
+        return false;
+    }
+    return true;
 }
 
 function getXuiInboundGroup(backendId) {
     const key = String(backendId);
-    if (!xuiInboundGroups[key]) {
-        xuiInboundGroups[key] = {
-            loaded: false,
-            loading: false,
-            error: '',
-            inbounds: []
-        };
-    }
-    return xuiInboundGroups[key];
+    if (!xuiState.inboundGroups[key]) xuiState.inboundGroups[key] = { loaded: false, loading: false, error: '', inbounds: [] };
+    return xuiState.inboundGroups[key];
 }
 
 function getXuiInboundsForBackend(backendId) {
@@ -2522,194 +1938,196 @@ function getXuiInboundsForBackend(backendId) {
 
 function getXuiClientGroup(backendId) {
     const key = String(backendId);
-    if (!xuiClientGroups[key]) {
-        xuiClientGroups[key] = {
-            loaded: false,
-            loading: false,
-            error: '',
-            clients: []
-        };
-    }
-    return xuiClientGroups[key];
+    if (!xuiState.clientGroups[key]) xuiState.clientGroups[key] = { loaded: false, loading: false, error: '', clients: [] };
+    return xuiState.clientGroups[key];
 }
 
 function getXuiClientsForBackend(backendId) {
     return getXuiClientGroup(backendId).clients || [];
 }
 
-function syncCurrentXuiInboundsFromGroup() {
-    xuiInbounds = currentXuiBackendId ? getXuiInboundsForBackend(currentXuiBackendId) : [];
-}
-
-function syncCurrentXuiClientsFromGroup() {
-    xuiClients = currentXuiBackendId ? getXuiClientsForBackend(currentXuiBackendId) : [];
-}
-
-function setXuiInboundGroupsMessage(message) {
-    const container = document.getElementById('xui-inbound-groups');
-    if (!container) return;
-    container.innerHTML = `<div class="xui-empty-state">${escapeHtml(message)}</div>`;
-}
-
-async function loadXuiInbounds(backendId = currentXuiBackendId, options = {}) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
-    if (!targetBackendId) {
-        setXuiInboundGroupsMessage('请先选择或新增一个 3x-ui 后端');
-        return;
-    }
-
-    const backend = xuiBackends.find(item => Number(item.id) === targetBackendId);
+async function loadXuiInbounds(backendId = xuiState.currentBackendId, options = {}) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
+    if (!targetBackendId) return;
+    const backend = findXuiBackend(targetBackendId);
     const group = getXuiInboundGroup(targetBackendId);
-
     if (!backend || !backend.configured) {
-        group.loaded = true;
-        group.loading = false;
-        group.error = backend ? '当前后端还未配置完整' : '后端不存在';
-        group.inbounds = [];
-        if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiInboundsFromGroup();
+        Object.assign(group, {
+            loaded: true, loading: false, inbounds: [], error: backend ? '当前后端还未配置完整' : '后端不存在'
+        });
         renderXuiInboundGroups();
         return;
     }
+    if (options.expand) xuiState.expanded.add(targetBackendId);
 
-    if (options.expand) {
-        xuiExpandedInboundBackends.add(targetBackendId);
-    }
-
+    const ticket = seq.start(`xui-inbounds-${targetBackendId}`);
     group.loading = true;
     group.error = '';
     renderXuiInboundGroups();
-
     try {
-        const response = await fetch(`/api/xui/inbounds?${xuiBackendQueryFor(targetBackendId)}`);
-        const data = await response.json();
-        if (!data.success) {
-            group.loaded = true;
-            group.loading = false;
-            group.error = data.message || '加载入站节点失败';
-            group.inbounds = [];
-            if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiInboundsFromGroup();
-            renderXuiInboundGroups();
-            return;
-        }
-
-        group.loaded = true;
-        group.loading = false;
-        group.error = '';
-        group.inbounds = data.inbounds || [];
-        if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiInboundsFromGroup();
+        const data = await api(`/api/xui/inbounds?${xuiBackendQueryFor(targetBackendId)}`, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        Object.assign(group, { loaded: true, loading: false, error: '', inbounds: data?.inbounds || [] });
         renderXuiInboundGroups();
-
         if (options.withClients !== false) {
             const clientGroup = getXuiClientGroup(targetBackendId);
-            if (!clientGroup.loaded && !clientGroup.loading) {
-                await loadXuiClients(targetBackendId);
-            }
+            if (!clientGroup.loaded && !clientGroup.loading) await loadXuiClients(targetBackendId);
         }
     } catch (error) {
-        group.loaded = true;
-        group.loading = false;
-        group.error = '加载入站节点失败: ' + error.message;
-        group.inbounds = [];
-        if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiInboundsFromGroup();
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        Object.assign(group, { loaded: true, loading: false, error: `加载入站节点失败：${error.message}`, inbounds: [] });
         renderXuiInboundGroups();
     }
+}
+
+async function loadXuiClients(backendId = xuiState.currentBackendId) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
+    if (!targetBackendId) return;
+    const clientGroup = getXuiClientGroup(targetBackendId);
+    const ticket = seq.start(`xui-clients-${targetBackendId}`);
+    clientGroup.loading = true;
+    clientGroup.error = '';
+    renderXuiInboundGroups();
+    try {
+        const data = await api(`/api/xui/clients?${xuiBackendQueryFor(targetBackendId)}`, { signal: ticket.signal });
+        if (!ticket.isCurrent()) return;
+        Object.assign(clientGroup, { loaded: true, loading: false, error: '', clients: data?.clients || [] });
+        if (Array.isArray(data?.inbounds)) {
+            const inboundGroup = getXuiInboundGroup(targetBackendId);
+            if (!inboundGroup.inbounds.length && !inboundGroup.loading) {
+                Object.assign(inboundGroup, { loaded: true, loading: false, error: '', inbounds: data.inbounds });
+            }
+        }
+        renderXuiInboundGroups();
+    } catch (error) {
+        if (isAbortError(error) || !ticket.isCurrent()) return;
+        Object.assign(clientGroup, { loaded: true, loading: false, error: `加载客户端失败：${error.message}`, clients: [] });
+        renderXuiInboundGroups();
+    }
+}
+
+function retryXuiInbounds(backendId) {
+    return loadXuiInbounds(backendId, { expand: true });
+}
+
+function retryXuiClients(backendId) {
+    return loadXuiClients(backendId);
 }
 
 async function toggleXuiInboundGroup(backendId) {
     const targetBackendId = Number(backendId);
     if (!targetBackendId) return;
-
-    if (xuiExpandedInboundBackends.has(targetBackendId)) {
-        xuiExpandedInboundBackends.delete(targetBackendId);
+    if (xuiState.expanded.has(targetBackendId)) {
+        xuiState.expanded.delete(targetBackendId);
         renderXuiInboundGroups();
         return;
     }
-
-    xuiExpandedInboundBackends.add(targetBackendId);
+    xuiState.expanded.add(targetBackendId);
+    renderXuiInboundGroups();
     const group = getXuiInboundGroup(targetBackendId);
     const clientGroup = getXuiClientGroup(targetBackendId);
-    renderXuiInboundGroups();
     const tasks = [];
-    if (!group.loaded && !group.loading) {
-        tasks.push(loadXuiInbounds(targetBackendId, { expand: true, withClients: false }));
-    }
-    if (!clientGroup.loaded && !clientGroup.loading) {
-        tasks.push(loadXuiClients(targetBackendId));
-    }
+    if (!group.loaded && !group.loading) tasks.push(loadXuiInbounds(targetBackendId, { expand: true, withClients: false }));
+    if (!clientGroup.loaded && !clientGroup.loading) tasks.push(loadXuiClients(targetBackendId));
     await Promise.all(tasks);
 }
 
-function renderXuiInbounds() {
-    renderXuiInboundGroups();
+function updateXuiGroupStatusBadge(item, backend) {
+    const badge = item.querySelector('[data-metric="group-state"]');
+    if (!badge) return;
+    const online = xuiState.statuses[backend.id]?.online;
+    const className = `badge ${!backend.configured ? 'badge-secondary' : (online ? 'badge-success' : 'badge-info')}`;
+    if (badge.className !== className) badge.className = className;
+    setNodeText(badge, !backend.configured ? '未配置' : (online ? '在线' : '待检测'));
+}
+
+function xuiGroupHeaderHtml(backend, group, expanded) {
+    const countText = group.loaded && !group.error
+        ? `${group.inbounds.length} 个节点`
+        : (group.loading ? '加载中' : '点击展开');
+    return `
+        <span class="xui-inbound-caret" aria-hidden="true">${expanded ? '▼' : '▶'}</span>
+        <span class="xui-inbound-title">
+            <strong>${esc(backend.name || `后端 ${backend.id}`)}</strong>
+            <small>${esc(backend.base_url || '未填写地址')} · 订阅地址 ${esc(backend.public_host || '自动提取')}</small>
+        </span>
+        <span class="badge" data-metric="group-state"></span>
+        <span class="xui-inbound-count">${esc(countText)}</span>
+    `;
 }
 
 function renderXuiInboundGroups() {
     const container = document.getElementById('xui-inbound-groups');
-    if (!container) return;
-    container.innerHTML = '';
-
-    if (!xuiBackends.length) {
-        setXuiInboundGroupsMessage('请先新增一个 3x-ui 后端');
+    if (!container || !xuiState.loaded) return;
+    if (!xuiState.backends.length) {
+        containerState(container, 'empty', { message: '请先新增一个 3x-ui 后端', className: 'xui-empty-state' });
         return;
     }
-
-    xuiBackends.forEach(backend => {
-        const backendId = Number(backend.id);
-        const group = getXuiInboundGroup(backendId);
-        const expanded = xuiExpandedInboundBackends.has(backendId);
-        const isCurrent = Number(currentXuiBackendId) === backendId;
-        const countText = group.loaded && !group.error ? `${group.inbounds.length} 个节点` : (group.loading ? '加载中' : '点击展开');
-        const statusClass = !backend.configured ? 'badge-secondary' : (xuiBackendStatuses[backendId]?.online ? 'badge-success' : 'badge-info');
-        const statusText = !backend.configured ? '未配置' : (xuiBackendStatuses[backendId]?.online ? '在线' : '待检测');
-
-        const item = document.createElement('div');
-        item.className = `xui-inbound-group${expanded ? ' expanded' : ''}${isCurrent ? ' current' : ''}`;
-        item.innerHTML = `
-            <button class="xui-inbound-group-header" type="button" onclick="toggleXuiInboundGroup(${backendId})">
-                <span class="xui-inbound-caret">${expanded ? '▼' : '▶'}</span>
-                <span class="xui-inbound-title">
-                    <strong>${escapeHtml(backend.name || ('后端 ' + backendId))}</strong>
-                    <small>${escapeHtml(backend.base_url || '未填写地址')} · 订阅地址 ${escapeHtml(backend.public_host || '自动提取')}</small>
-                </span>
-                <span class="badge ${statusClass}">${statusText}</span>
-                <span class="xui-inbound-count">${countText}</span>
-            </button>
-            <div class="xui-inbound-group-body">
-                ${expanded ? renderXuiInboundGroupBody(backend, group) : ''}
-            </div>
-        `;
-        container.appendChild(item);
+    const existing = new Map(Array.from(container.querySelectorAll(':scope > [data-backend-group]'))
+        .map(item => [item.dataset.backendGroup, item]));
+    Array.from(container.children).forEach(child => {
+        if (!child.matches('[data-backend-group]')) child.remove();
     });
+    xuiState.backends.forEach((backend, index) => {
+        const backendId = Number(backend.id);
+        const key = String(backendId);
+        let item = existing.get(key);
+        existing.delete(key);
+        if (!item) {
+            item = document.createElement('div');
+            item.dataset.backendGroup = key;
+            item.innerHTML = `
+                <button type="button" class="xui-inbound-group-header" ${act('toggleXuiInboundGroup', backendId)}
+                    aria-controls="xui-group-body-${esc(backendId)}" aria-expanded="false"></button>
+                <div class="xui-inbound-group-body" id="xui-group-body-${esc(backendId)}"></div>
+            `;
+        }
+        if (container.children[index] !== item) container.insertBefore(item, container.children[index] || null);
+
+        const group = getXuiInboundGroup(backendId);
+        const expanded = xuiState.expanded.has(backendId);
+        const isCurrent = Number(xuiState.currentBackendId) === backendId;
+        item.className = `xui-inbound-group${expanded ? ' expanded' : ''}${isCurrent ? ' current' : ''}`;
+
+        const header = item.querySelector('.xui-inbound-group-header');
+        header.setAttribute('aria-expanded', String(expanded));
+        const headerHtml = xuiGroupHeaderHtml(backend, group, expanded);
+        if (header._html !== headerHtml) {
+            header.innerHTML = headerHtml;
+            header._html = headerHtml;
+        }
+        updateXuiGroupStatusBadge(item, backend);
+
+        const body = item.querySelector('.xui-inbound-group-body');
+        const bodyHtml = expanded ? renderXuiInboundGroupBody(backend, group) : '';
+        if (body._html !== bodyHtml) {
+            setHtmlPreservingFocus(body, bodyHtml);
+            body._html = bodyHtml;
+            applyDynamicStyles(body);
+        }
+    });
+    existing.forEach(item => item.remove());
 }
 
 function renderXuiInboundGroupBody(backend, group) {
     const backendId = Number(backend.id);
-    if (!backend.configured) {
-        return '<div class="xui-group-message">该后端还未配置完整，请先编辑并测试连接</div>';
-    }
-    if (group.loading) {
-        return '<div class="xui-group-message">正在加载入站节点...</div>';
-    }
+    if (!backend.configured) return '<div class="xui-group-message">该后端还未配置完整，请先编辑并测试连接</div>';
     if (group.error) {
         return `
-            <div class="xui-group-message error">
-                ${escapeHtml(group.error)}
-                <button class="btn btn-secondary btn-small" onclick="event.stopPropagation(); loadXuiInbounds(${backendId}, { expand: true });">重试</button>
+            <div class="xui-group-message error" role="alert">
+                ${esc(group.error)}
+                <button type="button" class="btn btn-secondary btn-small" ${act('retryXuiInbounds', backendId)}>重试</button>
             </div>
         `;
     }
     if (!group.loaded) {
-        return '<div class="xui-group-message">点击后正在准备加载...</div>';
+        return `<div class="xui-group-message" role="status">${group.loading ? '正在加载入站节点…' : '点击后正在准备加载…'}</div>`;
     }
-    if (!group.inbounds.length) {
-        return '<div class="xui-group-message">暂无入站节点</div>';
-    }
-
+    if (!group.inbounds.length) return '<div class="xui-group-message">暂无入站节点</div>';
     const clientGroup = getXuiClientGroup(backendId);
-    const nodeCards = group.inbounds.map(inbound => renderXuiInboundNodeCard(inbound, backendId, clientGroup)).join('');
     return `
         <div class="xui-node-client-grid">
-            ${nodeCards}
+            ${group.inbounds.map(inbound => renderXuiInboundNodeCard(inbound, backendId, clientGroup)).join('')}
         </div>
     `;
 }
@@ -2721,43 +2139,43 @@ function getXuiClientsForInbound(backendId, inboundId) {
     );
 }
 
+function xuiClientCountBadge(clientGroup, clients) {
+    if (!clientGroup.loaded && clientGroup.loading) return '<span class="badge badge-info">客户端加载中</span>';
+    if (clientGroup.error) return '<span class="badge badge-danger">客户端加载失败</span>';
+    return `<span class="badge ${clients.length ? 'badge-primary' : 'badge-danger'}">${esc(clients.length)} 个客户端</span>`;
+}
+
 function renderXuiInboundNodeCard(inbound, backendId, clientGroup) {
     const used = Number(inbound.up || 0) + Number(inbound.down || 0);
     const total = Number(inbound.total || 0);
     const percent = total ? Math.min(100, Math.round(used / total * 100)) : 0;
     const clients = getXuiClientsForInbound(backendId, inbound.id);
-    const clientState = clientGroup.loading
-        ? '<span class="badge badge-info">客户端加载中</span>'
-        : clientGroup.error
-            ? '<span class="badge badge-danger">客户端加载失败</span>'
-            : `<span class="badge ${clients.length ? 'badge-primary' : 'badge-danger'}">${clients.length} 个客户端</span>`;
-
     return `
         <div class="xui-node-client-card">
             <div class="xui-node-parent">
                 <div class="xui-node-card-header">
                     <div class="xui-node-main">
                         <span class="xui-node-kind">入站节点</span>
-                        <strong>${escapeHtml(inbound.remark)}</strong>
-                        <small>${escapeHtml(inbound.tag || ('inbound-' + inbound.id))}</small>
+                        <strong>${esc(inbound.remark)}</strong>
+                        <small>${esc(inbound.tag || `inbound-${inbound.id}`)}</small>
                     </div>
                     <div class="xui-node-badges">
-                        <span class="badge badge-info">${escapeHtml(String(inbound.protocol || '').toUpperCase())}</span>
+                        <span class="badge badge-info">${esc(String(inbound.protocol || '').toUpperCase())}</span>
                         <span class="badge ${inbound.enable ? 'badge-success' : 'badge-danger'}">${inbound.enable ? '启用' : '停用'}</span>
-                        ${clientState}
+                        ${xuiClientCountBadge(clientGroup, clients)}
                     </div>
                     <div class="xui-node-actions">
-                        <button type="button" class="btn btn-primary btn-small" onclick="event.stopPropagation(); showAddXuiClientModal(${backendId}, ${inbound.id})">新增客户端</button>
-                        <button type="button" class="btn btn-info btn-small" onclick="event.stopPropagation(); showEditXuiInboundModal(${inbound.id}, ${backendId})">编辑节点</button>
-                        <button type="button" class="btn btn-danger btn-small" onclick="event.stopPropagation(); deleteXuiInbound(${inbound.id}, ${backendId}, this)">删除节点</button>
+                        <button type="button" class="btn btn-primary btn-small" ${act('showAddXuiClientModal', backendId, inbound.id)}>新增客户端</button>
+                        <button type="button" class="btn btn-info btn-small" ${act('showEditXuiInboundModal', inbound.id, backendId)}>编辑节点</button>
+                        <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiInbound', inbound.id, backendId)}>删除节点</button>
                     </div>
                 </div>
                 <div class="xui-node-meta">
-                    <span>端口：${escapeHtml(inbound.listen || '0.0.0.0')}:${inbound.port || '-'}</span>
-                    <span>流量：${formatBytes(used)} / ${total ? formatBytes(total) : '不限'}</span>
-                    <span>到期：${escapeHtml(formatXuiExpiry(inbound.expiryTime))}</span>
+                    <span>端口：${esc(inbound.listen || '0.0.0.0')}:${esc(inbound.port || '-')}</span>
+                    <span>流量：${esc(formatBytes(used))} / ${esc(total ? formatBytes(total) : '不限')}</span>
+                    <span>到期：${esc(formatXuiExpiry(inbound.expiryTime))}</span>
                 </div>
-                <div class="xui-usage-bar"><span style="width: ${percent}%;"></span></div>
+                <div class="xui-usage-bar" role="img" aria-label="流量使用 ${esc(percent)}%"><span data-usage-percent="${esc(percent)}"></span></div>
             </div>
             ${renderXuiInboundClientList(clients, backendId, inbound.id, clientGroup)}
         </div>
@@ -2765,42 +2183,37 @@ function renderXuiInboundNodeCard(inbound, backendId, clientGroup) {
 }
 
 function renderXuiInboundClientList(clients, backendId, inboundId, clientGroup) {
-    if (clientGroup.loading) {
-        return '<div class="xui-client-child-panel"><div class="xui-client-list-message">正在加载下级客户端...</div></div>';
-    }
     if (clientGroup.error) {
         return `
             <div class="xui-client-child-panel">
-            <div class="xui-client-list-message error">
-                ${escapeHtml(clientGroup.error)}
-                <button class="btn btn-secondary btn-small" onclick="loadXuiClients(${backendId})">重试</button>
-            </div>
+                <div class="xui-client-list-message error" role="alert">
+                    ${esc(clientGroup.error)}
+                    <button type="button" class="btn btn-secondary btn-small" ${act('retryXuiClients', backendId)}>重试</button>
+                </div>
             </div>
         `;
     }
     if (!clientGroup.loaded) {
-        return '<div class="xui-client-child-panel"><div class="xui-client-list-message">下级客户端尚未加载</div></div>';
+        return `<div class="xui-client-child-panel"><div class="xui-client-list-message" role="status">${clientGroup.loading ? '正在加载下级客户端…' : '下级客户端尚未加载'}</div></div>`;
     }
     if (!clients.length) {
         return `
             <div class="xui-client-child-panel empty">
-            <div class="xui-client-list-message warning">
-                未绑定客户端，节点暂不可用。
-                <button class="btn btn-primary btn-small" onclick="showAddXuiClientModal(${backendId}, ${inboundId})">为此节点新增客户端</button>
-            </div>
+                <div class="xui-client-list-message warning">
+                    未绑定客户端，节点暂不可用。
+                    <button type="button" class="btn btn-primary btn-small" ${act('showAddXuiClientModal', backendId, inboundId)}>为此节点新增客户端</button>
+                </div>
             </div>
         `;
     }
-
-    const items = clients.map(client => renderXuiInboundClientItem(client, backendId)).join('');
     return `
         <div class="xui-client-child-panel">
             <div class="xui-client-list-head">
                 <strong>下级客户端</strong>
-                <span>${clients.length} 个</span>
+                <span>${esc(clients.length)} 个</span>
             </div>
             <div class="xui-client-list">
-                ${items}
+                ${clients.map(client => renderXuiInboundClientItem(client, backendId)).join('')}
             </div>
         </div>
     `;
@@ -2812,82 +2225,30 @@ function renderXuiInboundClientItem(client, backendId) {
     const percent = total ? Math.min(100, Math.round(used / total * 100)) : 0;
     return `
         <div class="xui-client-row">
-            <span class="xui-client-branch"></span>
+            <span class="xui-client-branch" aria-hidden="true"></span>
             <div class="xui-client-name">
                 <span class="xui-client-kind">客户端</span>
-                <strong>${escapeHtml(client.email)}</strong>
-                ${client.comment ? `<small>${escapeHtml(client.comment)}</small>` : ''}
+                <strong>${esc(client.email)}</strong>
+                ${client.comment ? `<small>${esc(client.comment)}</small>` : ''}
             </div>
             <div class="xui-client-status">
                 <span class="badge ${client.enable ? 'badge-success' : 'badge-danger'}">${client.enable ? '启用' : '停用'}</span>
                 <span class="badge ${client.online ? 'badge-success' : 'badge-secondary'}">${client.online ? '在线' : '离线'}</span>
             </div>
             <div class="xui-client-usage">
-                ${formatBytes(used)} / ${total ? formatBytes(total) : '不限'}
-                <div class="xui-usage-bar"><span style="width: ${percent}%;"></span></div>
+                ${esc(formatBytes(used))} / ${esc(total ? formatBytes(total) : '不限')}
+                <div class="xui-usage-bar" role="img" aria-label="流量使用 ${esc(percent)}%"><span data-usage-percent="${esc(percent)}"></span></div>
             </div>
-            <div class="xui-client-expiry">${escapeHtml(formatXuiExpiry(client.expiryTime))}</div>
+            <div class="xui-client-expiry">${esc(formatXuiExpiry(client.expiryTime))}</div>
             <div class="action-buttons">
-                <button class="btn btn-info btn-small" onclick="showEditXuiClientModal('${escapeJs(client.email)}', ${backendId})">编辑</button>
-                <button class="btn btn-danger btn-small" onclick="deleteXuiClient('${escapeJs(client.email)}', ${backendId})">删除</button>
+                <button type="button" class="btn btn-info btn-small" ${act('showEditXuiClientModal', client.email, backendId)}>编辑</button>
+                <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiClient', client.email, backendId)}>删除</button>
             </div>
         </div>
     `;
 }
 
-async function loadXuiClients(backendId = currentXuiBackendId) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
-    if (!targetBackendId) return;
-
-    const clientGroup = getXuiClientGroup(targetBackendId);
-    clientGroup.loading = true;
-    clientGroup.error = '';
-    renderXuiInboundGroups();
-
-    try {
-        const response = await fetch(`/api/xui/clients?${xuiBackendQueryFor(targetBackendId)}`);
-        const data = await response.json();
-        if (!data.success) {
-            clientGroup.loaded = true;
-            clientGroup.loading = false;
-            clientGroup.error = data.message || '加载客户端失败';
-            clientGroup.clients = [];
-            if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiClientsFromGroup();
-            renderXuiInboundGroups();
-            return;
-        }
-
-        clientGroup.loaded = true;
-        clientGroup.loading = false;
-        clientGroup.error = '';
-        clientGroup.clients = data.clients || [];
-        if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiClientsFromGroup();
-
-        if (data.inbounds) {
-            const inboundGroup = getXuiInboundGroup(targetBackendId);
-            if (!inboundGroup.inbounds.length) {
-                inboundGroup.loaded = true;
-                inboundGroup.loading = false;
-                inboundGroup.error = '';
-                inboundGroup.inbounds = data.inbounds;
-                if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiInboundsFromGroup();
-            }
-        }
-        renderXuiInboundGroups();
-        renderXuiClients();
-    } catch (error) {
-        clientGroup.loaded = true;
-        clientGroup.loading = false;
-        clientGroup.error = '加载客户端失败: ' + error.message;
-        clientGroup.clients = [];
-        if (Number(currentXuiBackendId) === targetBackendId) syncCurrentXuiClientsFromGroup();
-        renderXuiInboundGroups();
-    }
-}
-
-function renderXuiClients() {
-    renderXuiInboundGroups();
-}
+// ============ 3x-ui 入站编辑器 ============
 
 function xuiInboundBaseId(prefix) {
     if (prefix === 'edit') return 'editXuiInbound';
@@ -2929,12 +2290,12 @@ function xuiSelectOptions(options, selected) {
 }
 
 function xuiConfiguredBackends() {
-    return xuiBackends.filter(backend => backend.configured);
+    return xuiState.backends.filter(backend => backend.configured);
 }
 
 function xuiDefaultInboundBackendId() {
     const configured = xuiConfiguredBackends();
-    const current = configured.find(backend => Number(backend.id) === Number(currentXuiBackendId));
+    const current = configured.find(backend => Number(backend.id) === Number(xuiState.currentBackendId));
     return Number(current?.id || configured[0]?.id || 0);
 }
 
@@ -2944,10 +2305,10 @@ function xuiBackendSelectOptions(selectedBackendId) {
         return '<option value="">暂无已配置后端</option>';
     }
     return configured.map(backend => {
-        const status = xuiBackendStatuses[backend.id] || {};
+        const status = xuiState.statuses[backend.id] || {};
         const stateText = status.online ? '在线' : status.loaded ? '离线' : '待检测';
         const label = `${backend.name || ('后端 ' + backend.id)} - ${stateText}`;
-        return `<option value="${backend.id}"${Number(backend.id) === Number(selectedBackendId) ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+        return `<option value="${esc(backend.id)}"${Number(backend.id) === Number(selectedBackendId) ? ' selected' : ''}>${escapeHtml(label)}</option>`;
     }).join('');
 }
 
@@ -2988,7 +2349,7 @@ function xuiParseJsonText(rawValue, fallback, label, silent = false) {
     try {
         return JSON.parse(raw);
     } catch (error) {
-        if (!silent) alert(`${label} JSON 格式错误: ${error.message}`);
+        if (!silent) warn(`${label} JSON 格式错误: ${error.message}`);
         throw error;
     }
 }
@@ -3014,13 +2375,6 @@ function xuiFirstValue(...values) {
 function xuiListFromAny(value) {
     if (Array.isArray(value)) return value.map(item => String(item).trim()).filter(Boolean);
     return xuiListFromText(value);
-}
-
-function xuiNumbersFromText(value) {
-    return String(value || '')
-        .split(/[\s,]+/)
-        .map(item => Number(item))
-        .filter(item => Number.isFinite(item));
 }
 
 function xuiRandomHex(length = 8) {
@@ -3052,7 +2406,7 @@ function xuiApiObject(data) {
 }
 
 function xuiInboundBackendIdFor(prefix) {
-    return Number(xuiInboundField(prefix, 'BackendId')?.value || xuiInboundEditorStates[prefix]?.backendId || currentXuiBackendId || 0);
+    return Number(xuiInboundField(prefix, 'BackendId')?.value || xuiState.editors[prefix]?.backendId || xuiState.currentBackendId || 0);
 }
 
 function xuiReadJsonField(prefix, field, fallback, label, silent = false) {
@@ -3119,7 +2473,7 @@ function xuiInboundProtocolSections(prefix, settings) {
     return `
         <div class="xui-form-grid xui-protocol-section" data-xui-protocol-section="vless">
             <div class="form-group">
-                <label>瑙ｅ瘑</label>
+                <label>解密</label>
                 <input type="text" id="${xuiInboundFieldId(prefix, 'Decryption')}" value="${escapeHtml(settings.decryption || 'none')}">
             </div>
             <div class="form-group">
@@ -3128,9 +2482,9 @@ function xuiInboundProtocolSections(prefix, settings) {
             </div>
             <div class="form-group xui-span-2">
                 <div class="xui-form-actions xui-inline-actions">
-                    <button type="button" class="btn btn-info btn-small" onclick="fillXuiVlessAuth('${prefix}', 'x25519')">X25519 认证</button>
-                    <button type="button" class="btn btn-info btn-small" onclick="fillXuiVlessAuth('${prefix}', 'mlkem768')">ML-KEM-768 认证</button>
-                    <button type="button" class="btn btn-danger btn-small" onclick="clearXuiVlessAuth('${prefix}')">清除</button>
+                    <button type="button" class="btn btn-info btn-small" ${act('fillXuiVlessAuth', prefix, 'x25519')}>X25519 认证</button>
+                    <button type="button" class="btn btn-info btn-small" ${act('fillXuiVlessAuth', prefix, 'mlkem768')}>ML-KEM-768 认证</button>
+                    <button type="button" class="btn btn-danger btn-small" ${act('clearXuiVlessAuth', prefix)}>清除</button>
                 </div>
                 <small id="${xuiInboundFieldId(prefix, 'VlessAuthSelected')}">已选择：${escapeHtml(vlessAuthSelected)}</small>
             </div>
@@ -3148,8 +2502,8 @@ function xuiInboundProtocolSections(prefix, settings) {
                     <div class="xui-fallback-header">
                         <span>Fallbacks</span>
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" onclick="addXuiVlessFallback('${prefix}')">添加回落</button>
-                            <button type="button" class="btn btn-secondary btn-small" onclick="fillXuiVlessFallbacks('${prefix}')">全部添加</button>
+                            <button type="button" class="btn btn-info btn-small" ${act('addXuiVlessFallback', prefix)}>添加回落</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('fillXuiVlessFallbacks', prefix)}>全部添加</button>
                         </div>
                     </div>
                     <textarea id="${xuiInboundFieldId(prefix, 'Fallbacks')}" rows="5">${escapeHtml(fallbackJson)}</textarea>
@@ -3321,7 +2675,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
 
     const createMode = isXuiInboundCreatePrefix(prefix);
     const initialBackendId = createMode
-        ? Number(xuiInboundEditorStates[prefix]?.backendId || xuiDefaultInboundBackendId())
+        ? Number(xuiState.editors[prefix]?.backendId || xuiDefaultInboundBackendId())
         : null;
     const payload = xuiInboundInitialPayload(inbound, initialBackendId);
     const settings = payload.settings || {};
@@ -3339,7 +2693,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
     const kcpSettings = stream.kcpSettings || {};
     const httpupgradeSettings = stream.httpupgradeSettings || {};
     const xhttpSettings = stream.xhttpSettings || {};
-    const activeTab = xuiInboundEditorStates[prefix]?.activeTab || 'base';
+    const activeTab = xuiState.editors[prefix]?.activeTab || 'base';
     const destOverride = Array.isArray(sniffing.destOverride) ? sniffing.destOverride : ['http', 'tls', 'quic', 'fakedns'];
     const pathValue = wsSettings.path || httpupgradeSettings.path || xhttpSettings.path || '/';
     const hostValue = wsSettings.host || wsSettings.headers?.Host || httpupgradeSettings.host || xhttpSettings.host || tlsSettings.serverName || '';
@@ -3361,13 +2715,13 @@ function renderXuiInboundEditor(prefix, inbound = null) {
     const realityMldsaSeedValue = xuiFirstValue(realitySettings.mldsa65Seed, realityNestedSettings.mldsa65Seed);
     const realityMldsaVerifyValue = xuiFirstValue(realityNestedSettings.mldsa65Verify, realitySettings.mldsa65Verify, realitySettings.mldsa65PublicKey);
 
-    xuiInboundEditorStates[prefix] = {
-        ...(xuiInboundEditorStates[prefix] || {}),
+    xuiState.editors[prefix] = {
+        ...(xuiState.editors[prefix] || {}),
         mode: prefix === 'edit' ? 'edit' : 'add',
         inbound,
         seedPayload: payload,
         activeTab,
-        backendId: selectedBackendId || xuiInboundEditorStates[prefix]?.backendId || null,
+        backendId: selectedBackendId || xuiState.editors[prefix]?.backendId || null,
         autoPort: createMode ? Number(payload.port || 0) : null
     };
 
@@ -3375,7 +2729,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
         <div class="xui-inbound-editor" data-prefix="${escapeHtml(prefix)}">
             <div class="xui-inbound-tabs">
                 ${XUI_INBOUND_TABS.map(tab => `
-                    <button type="button" class="${tab.value === activeTab ? 'active' : ''}" data-xui-inbound-tab="${tab.value}" onclick="switchXuiInboundEditorTab('${prefix}', '${tab.value}')">${escapeHtml(tab.label)}</button>
+                    <button type="button" class="${tab.value === activeTab ? 'active' : ''}" data-xui-inbound-tab="${esc(tab.value)}" ${act('switchXuiInboundEditorTab', prefix, tab.value)}>${escapeHtml(tab.label)}</button>
                 `).join('')}
             </div>
 
@@ -3423,7 +2777,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label>端口</label>
                         <div class="xui-port-row">
                             <input type="number" id="${xuiInboundFieldId(prefix, 'Port')}" min="1" max="65535" value="${escapeHtml(payload.port || '')}" placeholder="自动随机">
-                            ${createMode ? `<button type="button" class="btn btn-secondary btn-small" onclick="regenerateXuiInboundPort('${prefix}')">随机</button>` : ''}
+                            ${createMode ? `<button type="button" class="btn btn-secondary btn-small" ${act('regenerateXuiInboundPort', prefix)}>随机</button>` : ''}
                         </div>
                     </div>
                     <div class="form-group">
@@ -3462,7 +2816,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'AcceptProxyProtocol')}" ${(tcpSettings.acceptProxyProtocol || wsSettings.acceptProxyProtocol || httpupgradeSettings.acceptProxyProtocol) ? 'checked' : ''}> Proxy Protocol</label>
                     </div>
                     <div class="form-group checkbox-group" data-xui-network-section="tcp">
-                        <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'HttpObfuscation')}" ${tcpSettings.header?.type === 'http' ? 'checked' : ''}> HTTP 娣锋穯</label>
+                        <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'HttpObfuscation')}" ${tcpSettings.header?.type === 'http' ? 'checked' : ''}> HTTP 混淆</label>
                     </div>
                     <div class="form-group checkbox-group">
                         <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'Sockopt')}" ${stream.sockopt ? 'checked' : ''}> Sockopt</label>
@@ -3512,7 +2866,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'KcpCongestion')}" ${kcpSettings.congestion ? 'checked' : ''}> Congestion</label>
                     </div>
                     <div class="form-group" data-xui-network-section="xhttp">
-                        <label>XHTTP 妯″紡</label>
+                        <label>XHTTP 模式</label>
                         <select id="${xuiInboundFieldId(prefix, 'XhttpMode')}">
                             ${xuiSelectOptions([
                                 { value: 'auto', label: 'auto' },
@@ -3537,7 +2891,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                 <input type="hidden" id="${xuiInboundFieldId(prefix, 'Security')}" value="${escapeHtml(security)}">
                 <div class="xui-segmented">
                     ${XUI_INBOUND_SECURITY_OPTIONS.map(option => `
-                        <button type="button" class="${option.value === security ? 'active' : ''}" data-xui-security="${option.value}" onclick="setXuiInboundSecurity('${prefix}', '${option.value}')">${escapeHtml(option.label)}</button>
+                        <button type="button" class="${option.value === security ? 'active' : ''}" data-xui-security="${esc(option.value)}" ${act('setXuiInboundSecurity', prefix, option.value)}>${escapeHtml(option.label)}</button>
                     `).join('')}
                 </div>
                 <div class="xui-form-grid xui-security-fields" data-xui-security-section="tls">
@@ -3606,11 +2960,11 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label><input type="checkbox" id="${xuiInboundFieldId(prefix, 'TlsOneTimeLoading')}" ${tlsSettings.oneTimeLoading || tlsNestedSettings.oneTimeLoading ? 'checked' : ''}> 一次性加载</label>
                     </div>
                     <div class="form-group xui-span-2">
-                        <label>数字证书</label>
+                        <span class="form-label" id="${xuiInboundFieldId(prefix, 'TlsCertModeLabel')}">数字证书</span>
                         <input type="hidden" id="${xuiInboundFieldId(prefix, 'TlsCertMode')}" value="${escapeHtml(tlsCertificate.certificate || tlsCertificate.key ? 'content' : 'file')}">
-                        <div class="xui-segmented compact">
-                            <button type="button" data-xui-cert-mode="file" onclick="setXuiTlsCertMode('${prefix}', 'file')">文件路径</button>
-                            <button type="button" data-xui-cert-mode="content" onclick="setXuiTlsCertMode('${prefix}', 'content')">文件内容</button>
+                        <div class="xui-segmented compact" role="group" aria-labelledby="${xuiInboundFieldId(prefix, 'TlsCertModeLabel')}">
+                            <button type="button" data-xui-cert-mode="file" ${act('setXuiTlsCertMode', prefix, 'file')}>文件路径</button>
+                            <button type="button" data-xui-cert-mode="content" ${act('setXuiTlsCertMode', prefix, 'content')}>文件内容</button>
                         </div>
                     </div>
                     <div class="form-group" data-xui-cert-section="file">
@@ -3631,8 +2985,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions">
-                            <button type="button" class="btn btn-info btn-small" onclick="fillXuiTlsCertFromBackend('${prefix}')">从面板设置证书</button>
-                            <button type="button" class="btn btn-danger btn-small" onclick="clearXuiTlsCertificate('${prefix}')">清除</button>
+                            <button type="button" class="btn btn-info btn-small" ${act('fillXuiTlsCertFromBackend', prefix)}>从面板设置证书</button>
+                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiTlsCertificate', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group">
@@ -3670,8 +3024,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions">
-                            <button type="button" class="btn btn-info btn-small" onclick="fetchXuiEchCertificate('${prefix}')">获取 ECH 证书</button>
-                            <button type="button" class="btn btn-danger btn-small" onclick="clearXuiEchFields('${prefix}')">清除</button>
+                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiEchCertificate', prefix)}>获取 ECH 证书</button>
+                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiEchFields', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3701,14 +3055,14 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label>目标</label>
                         <div class="xui-port-row">
                             <input type="text" id="${xuiInboundFieldId(prefix, 'RealityDest')}" value="${escapeHtml(realityDestValue)}" placeholder="www.amd.com:443">
-                            <button type="button" class="btn btn-secondary btn-small" onclick="randomizeXuiRealityTarget('${prefix}')">随机</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('randomizeXuiRealityTarget', prefix)}>随机</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
                         <label>SNI</label>
                         <div class="xui-port-row">
                             <input type="text" id="${xuiInboundFieldId(prefix, 'RealityServerNames')}" value="${escapeHtml(realityServerNamesValue)}" placeholder="www.amd.com">
-                            <button type="button" class="btn btn-secondary btn-small" onclick="syncXuiRealitySniFromTarget('${prefix}')">同步</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('syncXuiRealitySniFromTarget', prefix)}>同步</button>
                         </div>
                     </div>
                     <div class="form-group">
@@ -3727,7 +3081,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                         <label>Short IDs</label>
                         <div class="xui-port-row">
                             <input type="text" id="${xuiInboundFieldId(prefix, 'RealityShortIds')}" value="${escapeHtml(realityShortIdsValue)}" placeholder="必填，逗号分隔">
-                            <button type="button" class="btn btn-secondary btn-small" onclick="randomizeXuiRealityShortIds('${prefix}')">随机</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('randomizeXuiRealityShortIds', prefix)}>随机</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3744,8 +3098,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" onclick="fetchXuiRealityCertificate('${prefix}')">获取新证书</button>
-                            <button type="button" class="btn btn-danger btn-small" onclick="clearXuiRealityCertificate('${prefix}')">清除</button>
+                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiRealityCertificate', prefix)}>获取新证书</button>
+                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiRealityCertificate', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3758,8 +3112,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" onclick="fetchXuiMldsa65Seed('${prefix}')">获取 Seed</button>
-                            <button type="button" class="btn btn-danger btn-small" onclick="clearXuiMldsa65Seed('${prefix}')">清除</button>
+                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiMldsa65Seed', prefix)}>获取 Seed</button>
+                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiMldsa65Seed', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3811,14 +3165,15 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     <textarea id="${xuiInboundFieldId(prefix, 'AdvancedPayload')}" rows="14" spellcheck="false"></textarea>
                 </div>
                 <div class="xui-form-actions">
-                    <button type="button" class="btn btn-secondary btn-small" onclick="updateXuiInboundAdvancedPreview('${prefix}', true)">从表单生成 JSON</button>
-                    <button type="button" class="btn btn-info btn-small" onclick="applyXuiInboundAdvancedJson('${prefix}')">从 JSON 回填表单</button>
-                    <button type="button" class="btn btn-secondary btn-small" onclick="formatXuiInboundAdvancedJson('${prefix}')">格式化</button>
+                    <button type="button" class="btn btn-secondary btn-small" ${act('updateXuiInboundAdvancedPreview', prefix, true)}>从表单生成 JSON</button>
+                    <button type="button" class="btn btn-info btn-small" ${act('applyXuiInboundAdvancedJson', prefix)}>从 JSON 回填表单</button>
+                    <button type="button" class="btn btn-secondary btn-small" ${act('formatXuiInboundAdvancedJson', prefix)}>格式化</button>
                 </div>
             </div>
         </div>
     `;
 
+    linkLabels(mount);
     bindXuiInboundEditor(prefix);
     refreshXuiInboundEditor(prefix);
     updateXuiInboundAdvancedPreview(prefix, true);
@@ -3845,10 +3200,10 @@ function bindXuiInboundEditor(prefix) {
     const backendSelect = xuiInboundField(prefix, 'BackendId');
     if (backendSelect) {
         backendSelect.addEventListener('change', () => {
-            const previousAutoPort = Number(xuiInboundEditorStates[prefix]?.autoPort || 0);
+            const previousAutoPort = Number(xuiState.editors[prefix]?.autoPort || 0);
             const portInput = xuiInboundField(prefix, 'Port');
-            xuiInboundEditorStates[prefix] = {
-                ...(xuiInboundEditorStates[prefix] || {}),
+            xuiState.editors[prefix] = {
+                ...(xuiState.editors[prefix] || {}),
                 backendId: Number(backendSelect.value || 0)
             };
             if (portInput && (!portInput.value || Number(portInput.value) === previousAutoPort)) {
@@ -3859,8 +3214,8 @@ function bindXuiInboundEditor(prefix) {
 }
 
 function switchXuiInboundEditorTab(prefix, tab) {
-    if (!xuiInboundEditorStates[prefix]) return;
-    xuiInboundEditorStates[prefix].activeTab = tab;
+    if (!xuiState.editors[prefix]) return;
+    xuiState.editors[prefix].activeTab = tab;
     document.querySelectorAll(`#${xuiInboundMountId(prefix)} [data-xui-inbound-tab]`).forEach(button => {
         button.classList.toggle('active', button.dataset.xuiInboundTab === tab);
     });
@@ -3892,27 +3247,16 @@ function clearXuiTlsCertificate(prefix) {
 }
 
 async function fillXuiTlsCertFromBackend(prefix) {
-    const backendId = Number(xuiInboundField(prefix, 'BackendId')?.value || xuiInboundEditorStates[prefix]?.backendId || currentXuiBackendId || 0);
-    if (!backendId) {
-        alert('请先选择后端');
-        return;
-    }
-    try {
-        const response = await fetch(`/api/xui/server/web-cert-files?${xuiBackendQueryFor(backendId)}`);
-        const data = await response.json();
-        if (!data.success) {
-            alert('获取证书路径失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        const cert = data.cert || data.obj || data.payload || {};
-        const certFile = xuiFirstValue(cert.certificateFile, cert.certFile, cert.publicKeyFile, cert.cert, cert.certificate);
-        const keyFile = xuiFirstValue(cert.keyFile, cert.privateKeyFile, cert.key, cert.privateKey);
-        if (certFile) xuiInboundField(prefix, 'CertFile').value = certFile;
-        if (keyFile) xuiInboundField(prefix, 'KeyFile').value = keyFile;
-        setXuiTlsCertMode(prefix, 'file');
-    } catch (error) {
-        alert('获取证书路径失败: ' + error.message);
-    }
+    const backendId = xuiInboundBackendIdFor(prefix);
+    if (!backendId) return warn('请先选择后端');
+    const data = await api(`/api/xui/server/web-cert-files?${xuiBackendQueryFor(backendId)}`);
+    const cert = data.cert || data.obj || data.payload || {};
+    const certFile = xuiFirstValue(cert.certificateFile, cert.certFile, cert.publicKeyFile, cert.cert, cert.certificate);
+    const keyFile = xuiFirstValue(cert.keyFile, cert.privateKeyFile, cert.key, cert.privateKey);
+    if (!certFile && !keyFile) return warn('面板未返回证书路径');
+    if (certFile) xuiInboundField(prefix, 'CertFile').value = certFile;
+    if (keyFile) xuiInboundField(prefix, 'KeyFile').value = keyFile;
+    setXuiTlsCertMode(prefix, 'file');
 }
 
 function clearXuiEchFields(prefix) {
@@ -3924,36 +3268,17 @@ function clearXuiEchFields(prefix) {
 }
 
 async function fetchXuiEchCertificate(prefix) {
-    const backendId = Number(xuiInboundField(prefix, 'BackendId')?.value || xuiInboundEditorStates[prefix]?.backendId || currentXuiBackendId || 0);
-    if (!backendId) {
-        alert('请先选择后端');
-        return;
-    }
+    const backendId = xuiInboundBackendIdFor(prefix);
+    if (!backendId) return warn('请先选择后端');
     const sni = xuiInboundField(prefix, 'Sni')?.value.trim() || '';
-    if (!sni) {
-        alert('请先填写 SNI');
-        return;
-    }
-    try {
-        const response = await fetch('/api/xui/server/ech-cert', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ backend_id: backendId, sni })
-        });
-        const data = await response.json();
-        if (!data.success) {
-            alert('获取 ECH 证书失败: ' + (data.message || '未知错误'));
-            return;
-        }
-        const cert = data.cert || data.obj || data.payload || {};
-        const echKey = xuiFirstValue(cert.echServerKeys, cert.serverKeys, cert.key, cert.privateKey, cert.echKey);
-        const echConfig = xuiFirstValue(cert.echConfigList, cert.configList, cert.configs, cert.echConfig);
-        if (echKey) xuiInboundField(prefix, 'EchKey').value = Array.isArray(echKey) ? echKey.join(',') : echKey;
-        if (echConfig) xuiInboundField(prefix, 'EchConfig').value = Array.isArray(echConfig) ? echConfig.join(',') : echConfig;
-        updateXuiInboundAdvancedPreview(prefix, false);
-    } catch (error) {
-        alert('获取 ECH 证书失败: ' + error.message);
-    }
+    if (!sni) return warn('请先填写 SNI');
+    const data = await api('/api/xui/server/ech-cert', { method: 'POST', body: { backend_id: backendId, sni } });
+    const cert = data.cert || data.obj || data.payload || {};
+    const echKey = xuiFirstValue(cert.echServerKeys, cert.serverKeys, cert.key, cert.privateKey, cert.echKey);
+    const echConfig = xuiFirstValue(cert.echConfigList, cert.configList, cert.configs, cert.echConfig);
+    if (echKey) xuiInboundField(prefix, 'EchKey').value = Array.isArray(echKey) ? echKey.join(',') : echKey;
+    if (echConfig) xuiInboundField(prefix, 'EchConfig').value = Array.isArray(echConfig) ? echConfig.join(',') : echConfig;
+    updateXuiInboundAdvancedPreview(prefix, false);
 }
 
 function updateXuiVlessAuthLabel(prefix) {
@@ -3966,43 +3291,21 @@ function updateXuiVlessAuthLabel(prefix) {
 
 async function fetchXuiServerHelper(prefix, path, label) {
     const backendId = xuiInboundBackendIdFor(prefix);
-    if (!backendId) {
-        alert('请先选择后端');
-        return null;
-    }
+    if (!backendId) return warn('请先选择后端');
     try {
-        const response = await fetch(`${path}?${xuiBackendQueryFor(backendId)}`, {
-            credentials: 'same-origin',
-            headers: { 'Accept': 'application/json' }
-        });
-        const raw = await response.text();
-        let data;
-        try {
-            data = JSON.parse(raw);
-        } catch (parseError) {
-            const redirectedToLogin = response.redirected || (response.url || '').includes('/login');
-            const detail = redirectedToLogin
-                ? '登录状态已过期，请刷新页面重新登录'
-                : `接口返回了非 JSON 内容，HTTP ${response.status}`;
-            alert(`${label}失败: ${detail}`);
-            return null;
-        }
-        if (!data.success) {
-            alert(`${label}失败: ${data.message || '未知错误'}`);
-            return null;
-        }
-        return xuiApiObject(data);
+        return xuiApiObject(await api(`${path}?${xuiBackendQueryFor(backendId)}`));
     } catch (error) {
-        alert(`${label}失败: ${error.message}`);
+        reportError(error, `${label}失败`);
         return null;
     }
 }
 
 async function fillXuiVlessAuth(prefix, type) {
     const obj = await fetchXuiServerHelper(prefix, '/api/xui/server/vless-auth', '获取 VLESS 认证');
+    if (!obj) return;
     const auths = Array.isArray(obj?.auths) ? obj.auths : (Array.isArray(obj) ? obj : []);
     if (!auths.length) {
-        alert('当前后端没有返回可用的 VLESS 认证选项');
+        warn('当前后端没有返回可用的 VLESS 认证选项');
         return;
     }
     const needle = type === 'mlkem768' ? 'ml' : 'x25519';
@@ -4041,7 +3344,7 @@ function addXuiVlessFallback(prefix) {
 
 function fillXuiVlessFallbacks(prefix) {
     const backendId = xuiInboundBackendIdFor(prefix) || xuiDefaultInboundBackendId();
-    const currentInboundId = Number(currentXuiEditInboundId || 0);
+    const currentInboundId = Number(xuiState.editInboundId || 0);
     const fallbacks = getXuiInboundsForBackend(backendId)
         .filter(inbound => Number(inbound.id || 0) !== currentInboundId && inbound.port)
         .map(inbound => ({
@@ -4052,7 +3355,7 @@ function fillXuiVlessFallbacks(prefix) {
             xver: 0
         }));
     if (!fallbacks.length) {
-        alert('当前后端没有可自动加入的其他入站节点');
+        warn('当前后端没有可自动加入的其他入站节点');
         return;
     }
     setXuiFallbacks(prefix, fallbacks);
@@ -4120,14 +3423,14 @@ function clearXuiMldsa65Seed(prefix) {
 }
 
 function regenerateXuiInboundPort(prefix = 'add') {
-    const backendId = Number(xuiInboundField(prefix, 'BackendId')?.value || xuiInboundEditorStates[prefix]?.backendId || xuiDefaultInboundBackendId());
+    const backendId = Number(xuiInboundField(prefix, 'BackendId')?.value || xuiState.editors[prefix]?.backendId || xuiDefaultInboundBackendId());
     const port = randomXuiInboundPort(backendId);
     const portInput = xuiInboundField(prefix, 'Port');
     if (portInput) {
         portInput.value = port;
     }
-    xuiInboundEditorStates[prefix] = {
-        ...(xuiInboundEditorStates[prefix] || {}),
+    xuiState.editors[prefix] = {
+        ...(xuiState.editors[prefix] || {}),
         backendId,
         autoPort: port
     };
@@ -4521,7 +3824,7 @@ function buildXuiInboundSniffing(prefix) {
 
 function buildXuiInboundPayloadFromForm(prefix, silent = false) {
     try {
-        const state = xuiInboundEditorStates[prefix] || {};
+        const state = xuiState.editors[prefix] || {};
         const seed = xuiDeepClone(state.seedPayload || xuiInboundDefaultPayload());
         ['id', 'up', 'down', 'clientStats', 'raw'].forEach(key => delete seed[key]);
 
@@ -4529,11 +3832,11 @@ function buildXuiInboundPayloadFromForm(prefix, silent = false) {
         const port = Number(xuiInboundField(prefix, 'Port')?.value || (silent ? 443 : NaN));
         const remark = xuiInboundField(prefix, 'Remark')?.value.trim() || (silent ? 'New Inbound' : '');
         if (!remark) {
-            if (!silent) alert('请填写节点备注');
+            if (!silent) warn('请填写节点备注');
             return null;
         }
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
-            if (!silent) alert('端口必须是 1-65535 的整数');
+            if (!silent) warn('端口必须是 1-65535 的整数');
             return null;
         }
 
@@ -4579,15 +3882,15 @@ function applyXuiInboundAdvancedJson(prefix) {
     try {
         parsed = JSON.parse(advancedPayload.value);
     } catch (error) {
-        alert('高级 JSON 格式错误: ' + error.message);
+        warn('高级 JSON 格式错误: ' + error.message);
         return;
     }
-    xuiInboundEditorStates[prefix] = {
-        ...(xuiInboundEditorStates[prefix] || {}),
+    xuiState.editors[prefix] = {
+        ...(xuiState.editors[prefix] || {}),
         seedPayload: parsed,
         inbound: { raw: parsed, settings: parsed.settings, streamSettings: parsed.streamSettings, sniffing: parsed.sniffing }
     };
-    renderXuiInboundEditor(prefix, xuiInboundEditorStates[prefix].inbound);
+    renderXuiInboundEditor(prefix, xuiState.editors[prefix].inbound);
 }
 
 function formatXuiInboundAdvancedJson(prefix) {
@@ -4596,7 +3899,7 @@ function formatXuiInboundAdvancedJson(prefix) {
     try {
         advancedPayload.value = xuiJson(JSON.parse(advancedPayload.value));
     } catch (error) {
-        alert('高级 JSON 格式错误: ' + error.message);
+        warn('高级 JSON 格式错误: ' + error.message);
     }
 }
 
@@ -4610,7 +3913,7 @@ function collectXuiInboundPayload(prefix) {
                 preserve_clients: true
             };
         } catch (error) {
-            alert('高级 JSON 格式错误: ' + error.message);
+            warn('高级 JSON 格式错误: ' + error.message);
             return null;
         }
     }
@@ -4622,152 +3925,205 @@ function collectXuiInboundPayload(prefix) {
     };
 }
 
+
+// ============ 3x-ui 入站 / 客户端增删改 ============
+
+function reloadXuiBackendData(backendId) {
+    xuiState.expanded.add(Number(backendId));
+    return Promise.all([
+        loadXuiInbounds(backendId, { expand: true, withClients: false }),
+        loadXuiClients(backendId)
+    ]);
+}
+
 function showAddXuiInboundModal() {
     const backendId = xuiDefaultInboundBackendId();
-    if (!backendId) {
-        alert('请先新增并配置一个 3x-ui 后端，再创建入站节点');
-        return;
-    }
-    xuiInboundEditorStates.add = { activeTab: 'base', mode: 'add', inbound: null, backendId };
+    if (!backendId) return warn('请先新增并配置一个 3x-ui 后端，再创建入站节点');
+    xuiState.editors.add = { activeTab: 'base', mode: 'add', inbound: null, backendId };
     renderXuiInboundEditor('add');
-    document.getElementById('addXuiInboundModal').style.display = 'block';
+    openModal('addXuiInboundModal');
 }
 
 async function createXuiInbound() {
-    const backendId = Number(xuiInboundField('add', 'BackendId')?.value || xuiInboundEditorStates.add?.backendId || 0);
-    if (!backendId) {
-        alert('请选择要生成入站节点的 3x-ui 后端');
-        return;
-    }
+    const backendId = Number(xuiInboundField('add', 'BackendId')?.value || xuiState.editors.add?.backendId || 0);
+    if (!backendId) return warn('请选择要生成入站节点的 3x-ui 后端');
     const payload = collectXuiInboundPayload('add');
     if (!payload) return;
     payload.backend_id = backendId;
-
-    try {
-        const response = await fetch('/api/xui/inbounds', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (data.success) {
-            closeModal('addXuiInboundModal');
-            setCurrentXuiBackendId(backendId);
-            syncCurrentXuiInboundsFromGroup();
-            syncCurrentXuiClientsFromGroup();
-            renderXuiBackendCards();
-            renderXuiInboundGroups();
-            await loadXuiInbounds(backendId, { expand: true });
-            await loadXuiClients(backendId);
-        } else {
-            alert('创建失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
+    await api('/api/xui/inbounds', { method: 'POST', body: payload });
+    closeModal('addXuiInboundModal');
+    notify.success('入站节点已创建');
+    setCurrentXuiBackendId(backendId);
+    renderXuiBackendCards();
+    await reloadXuiBackendData(backendId);
 }
 
-function showEditXuiInboundModal(inboundId, backendId = currentXuiBackendId) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
+function showEditXuiInboundModal(inboundId, backendId = xuiState.currentBackendId) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
     const inbound = getXuiInboundsForBackend(targetBackendId).find(item => Number(item.id) === Number(inboundId));
-    if (!inbound) {
-        alert('入站节点不存在');
-        return;
-    }
-
-    setCurrentXuiBackendId(targetBackendId);
-    syncCurrentXuiInboundsFromGroup();
-    renderXuiBackendCards();
-    renderXuiInboundGroups();
-    currentXuiEditInboundId = inboundId;
-    currentXuiEditInboundBackendId = targetBackendId;
-    xuiInboundEditorStates.edit = { activeTab: 'base', mode: 'edit', inbound };
+    if (!inbound) return warn('入站节点不存在，请刷新后重试');
+    xuiState.editInboundId = Number(inboundId);
+    xuiState.editInboundBackendId = targetBackendId;
+    xuiState.editors.edit = { activeTab: 'base', mode: 'edit', inbound };
     renderXuiInboundEditor('edit', inbound);
-    document.getElementById('editXuiInboundModal').style.display = 'block';
+    openModal('editXuiInboundModal');
 }
 
 async function saveXuiInboundEdit() {
-    if (!currentXuiEditInboundId) return;
-    const targetBackendId = currentXuiEditInboundBackendId || currentXuiBackendId;
+    if (!xuiState.editInboundId) return;
+    const targetBackendId = xuiState.editInboundBackendId || xuiState.currentBackendId;
     if (!targetBackendId) return;
     const payload = collectXuiInboundPayload('edit');
     if (!payload) return;
     payload.backend_id = targetBackendId;
-
-    try {
-        const response = await fetch(`/api/xui/inbounds/${currentXuiEditInboundId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (data.success) {
-            closeModal('editXuiInboundModal');
-            await loadXuiInbounds(targetBackendId, { expand: true });
-            if (Number(currentXuiBackendId) === Number(targetBackendId)) {
-                await loadXuiClients();
-            }
-        } else {
-            alert('保存失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    }
+    await api(`/api/xui/inbounds/${encodeURIComponent(xuiState.editInboundId)}`, { method: 'PUT', body: payload });
+    closeModal('editXuiInboundModal');
+    notify.success('入站节点已保存');
+    await reloadXuiBackendData(targetBackendId);
 }
 
-async function deleteXuiInbound(inboundId, backendId = currentXuiBackendId, actionButton = null) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
+async function deleteXuiInbound(inboundId, backendId = xuiState.currentBackendId) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
     if (!targetBackendId) return;
-    if (!confirm('确定要删除这个 3x-ui 入站节点吗？此操作会影响挂载的客户端。')) return;
-    const originalText = actionButton?.textContent || '删除节点';
-
-    try {
-        if (actionButton) {
-            actionButton.disabled = true;
-            actionButton.textContent = '删除中...';
-        }
-        const response = await fetch(`/api/xui/inbounds/${inboundId}?${xuiBackendQueryFor(targetBackendId)}`, { method: 'DELETE' });
-        let data;
-        try {
-            data = await response.json();
-        } catch (parseError) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText || '响应不是 JSON'}`);
-        }
-        if (!response.ok || !data.success) {
-            throw new Error(data.message || '未知错误');
-        }
-
-        const group = getXuiInboundGroup(targetBackendId);
-        group.inbounds = (group.inbounds || []).filter(item => Number(item.id) !== Number(inboundId));
-        const clientGroup = getXuiClientGroup(targetBackendId);
-        clientGroup.clients = (clientGroup.clients || []).filter(client =>
-            !(client.inboundIds || []).map(Number).includes(Number(inboundId))
-        );
-        if (Number(currentXuiBackendId) === Number(targetBackendId)) {
-            syncCurrentXuiInboundsFromGroup();
-            syncCurrentXuiClientsFromGroup();
-        }
-        renderXuiInboundGroups();
-
-        await loadXuiInbounds(targetBackendId, { expand: true });
-        if (Number(currentXuiBackendId) === Number(targetBackendId)) {
-            await loadXuiClients();
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    } finally {
-        if (actionButton && document.body.contains(actionButton)) {
-            actionButton.disabled = false;
-            actionButton.textContent = originalText;
-        }
-    }
+    const ok = await confirmDialog({
+        title: '删除入站节点',
+        message: '确定要删除这个 3x-ui 入站节点吗？此操作会影响挂载的客户端。',
+        confirmText: '删除',
+        danger: true
+    });
+    if (!ok) return;
+    showResponseWarning(await api(
+        `/api/xui/inbounds/${encodeURIComponent(inboundId)}?${xuiBackendQueryFor(targetBackendId)}`,
+        { method: 'DELETE' }
+    ));
+    const group = getXuiInboundGroup(targetBackendId);
+    group.inbounds = (group.inbounds || []).filter(item => Number(item.id) !== Number(inboundId));
+    const clientGroup = getXuiClientGroup(targetBackendId);
+    clientGroup.clients = (clientGroup.clients || []).filter(client =>
+        !(client.inboundIds || []).map(Number).includes(Number(inboundId))
+    );
+    renderXuiInboundGroups();
+    notify.success('入站节点已删除');
+    await reloadXuiBackendData(targetBackendId);
 }
 
-function renderXuiInboundOptions(selectId, selectedIds = [], backendId = currentXuiBackendId) {
+async function showAddXuiClientModal(backendId = xuiState.currentBackendId, inboundId = null) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
+    if (!targetBackendId) return warn('请先选择或新增一个 3x-ui 后端');
+    setCurrentXuiBackendId(targetBackendId);
+    renderXuiBackendCards();
+    renderXuiInboundGroups();
+    const group = getXuiInboundGroup(targetBackendId);
+    if (!group.loaded && !group.loading) await loadXuiInbounds(targetBackendId, { expand: true });
+
+    const backend = findXuiBackend(targetBackendId);
+    const inbound = inboundId
+        ? getXuiInboundsForBackend(targetBackendId).find(item => Number(item.id) === Number(inboundId))
+        : null;
+    document.getElementById('xuiClientNodeHint').textContent = inbound
+        ? `将客户端挂载到：${backend?.name || '当前后端'} / ${inbound.remark || `节点 ${inbound.id}`}`
+        : '请选择要挂载的入站节点。';
+    document.getElementById('xuiClientEmail').value = '';
+    document.getElementById('xuiClientSubId').value = '';
+    document.getElementById('xuiClientTotalGb').value = 0;
+    document.getElementById('xuiClientExpiryDays').value = 0;
+    document.getElementById('xuiClientLimitIp').value = 0;
+    document.getElementById('xuiClientComment').value = '';
+    document.getElementById('xuiClientEnable').checked = true;
+    renderXuiInboundOptions('xuiClientInboundIds', inboundId ? [Number(inboundId)] : [], targetBackendId);
+    openModal('addXuiClientModal');
+}
+
+async function createXuiClient() {
+    if (!ensureXuiBackendSelected()) return;
+    const backendId = xuiState.currentBackendId;
+    const email = document.getElementById('xuiClientEmail').value.trim();
+    const inboundIds = getSelectedNumberValues('xuiClientInboundIds');
+    if (!email) return warn('请填写客户端 Email / 唯一标识');
+    if (!inboundIds.length) return warn('请至少选择一个入站节点');
+    await api('/api/xui/clients', {
+        method: 'POST',
+        body: {
+            email,
+            sub_id: document.getElementById('xuiClientSubId').value.trim(),
+            total_gb: document.getElementById('xuiClientTotalGb').value,
+            expiry_days: document.getElementById('xuiClientExpiryDays').value,
+            limit_ip: document.getElementById('xuiClientLimitIp').value,
+            comment: document.getElementById('xuiClientComment').value.trim(),
+            enable: document.getElementById('xuiClientEnable').checked,
+            inbound_ids: inboundIds,
+            backend_id: backendId
+        }
+    });
+    closeModal('addXuiClientModal');
+    notify.success('客户端已创建');
+    await reloadXuiBackendData(backendId);
+}
+
+async function showEditXuiClientModal(email, backendId = xuiState.currentBackendId) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
+    setCurrentXuiBackendId(targetBackendId);
+    if (!getXuiInboundGroup(targetBackendId).loaded) {
+        await loadXuiInbounds(targetBackendId, { expand: true, withClients: false });
+    }
+    const client = getXuiClientsForBackend(targetBackendId).find(item => item.email === email);
+    if (!client) return warn('客户端不存在，请刷新后重试');
+
+    xuiState.editClientEmail = email;
+    xuiState.editClientBackendId = targetBackendId;
+    document.getElementById('editXuiClientEmailLabel').textContent = email;
+    document.getElementById('editXuiClientUsageLabel').textContent =
+        `${formatBytes(client.traffic?.used || 0)} / ${client.totalGB ? formatBytes(client.totalGB) : '不限'}`;
+    document.getElementById('editXuiClientTotalGb').value = xuiBytesToGb(client.totalGB);
+    document.getElementById('editXuiClientExpiryDays').value = xuiDaysFromExpiry(client.expiryTime);
+    document.getElementById('editXuiClientLimitIp').value = client.limitIp || 0;
+    document.getElementById('editXuiClientComment').value = client.comment || '';
+    document.getElementById('editXuiClientEnable').checked = client.enable !== false;
+    renderXuiInboundOptions('editXuiClientInboundIds', client.inboundIds || [], targetBackendId);
+    openModal('editXuiClientModal');
+}
+
+async function saveXuiClientEdit() {
+    if (!xuiState.editClientEmail) return;
+    const targetBackendId = xuiState.editClientBackendId || xuiState.currentBackendId;
+    if (!targetBackendId) return;
+    await api(`/api/xui/clients/${encodeURIComponent(xuiState.editClientEmail)}`, {
+        method: 'PUT',
+        body: {
+            total_gb: document.getElementById('editXuiClientTotalGb').value,
+            expiry_days: document.getElementById('editXuiClientExpiryDays').value,
+            limit_ip: document.getElementById('editXuiClientLimitIp').value,
+            comment: document.getElementById('editXuiClientComment').value.trim(),
+            enable: document.getElementById('editXuiClientEnable').checked,
+            inbound_ids: getSelectedNumberValues('editXuiClientInboundIds'),
+            backend_id: targetBackendId
+        }
+    });
+    closeModal('editXuiClientModal');
+    notify.success('客户端已保存');
+    await reloadXuiBackendData(targetBackendId);
+}
+
+async function deleteXuiClient(email, backendId = xuiState.currentBackendId) {
+    const targetBackendId = Number(backendId || xuiState.currentBackendId);
+    if (!targetBackendId) return;
+    const ok = await confirmDialog({
+        title: '删除客户端', message: `确定要删除客户端 ${email} 吗？`, confirmText: '删除', danger: true
+    });
+    if (!ok) return;
+    showResponseWarning(await api(
+        `/api/xui/clients/${encodeURIComponent(email)}?${xuiBackendQueryFor(targetBackendId)}`,
+        { method: 'DELETE' }
+    ));
+    notify.success('客户端已删除');
+    await reloadXuiBackendData(targetBackendId);
+}
+
+function renderXuiInboundOptions(selectId, selectedIds = [], backendId = xuiState.currentBackendId) {
     const select = document.getElementById(selectId);
     const selected = new Set(selectedIds.map(Number));
     const inbounds = getXuiInboundsForBackend(backendId);
-    select.innerHTML = '';
+    select.replaceChildren();
 
     if (!inbounds.length) {
         const option = document.createElement('option');
@@ -4786,675 +4142,239 @@ function renderXuiInboundOptions(selectId, selectedIds = [], backendId = current
     });
 }
 
-async function showAddXuiClientModal(backendId = currentXuiBackendId, inboundId = null) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
-    if (!targetBackendId) {
-        alert('请先选择或新增一个 3x-ui 后端');
-        return;
-    }
 
-    setCurrentXuiBackendId(targetBackendId);
-    syncCurrentXuiInboundsFromGroup();
-    syncCurrentXuiClientsFromGroup();
-    renderXuiBackendCards();
-    renderXuiInboundGroups();
-
-    const group = getXuiInboundGroup(targetBackendId);
-    if (!group.loaded && !group.loading) {
-        await loadXuiInbounds(targetBackendId, { expand: true });
-    }
-
-    const selectedIds = inboundId ? [Number(inboundId)] : [];
-    const backend = xuiBackends.find(item => Number(item.id) === targetBackendId);
-    const inbound = inboundId
-        ? getXuiInboundsForBackend(targetBackendId).find(item => Number(item.id) === Number(inboundId))
-        : null;
-    const hint = document.getElementById('xuiClientNodeHint');
-    if (hint) {
-        hint.textContent = inbound
-            ? `将客户端挂载到：${backend?.name || '当前后端'} / ${inbound.remark || ('节点 ' + inbound.id)}`
-            : '请选择要挂载的入站节点。';
-    }
-    document.getElementById('xuiClientEmail').value = '';
-    document.getElementById('xuiClientSubId').value = '';
-    document.getElementById('xuiClientTotalGb').value = 0;
-    document.getElementById('xuiClientExpiryDays').value = 0;
-    document.getElementById('xuiClientLimitIp').value = 0;
-    document.getElementById('xuiClientComment').value = '';
-    document.getElementById('xuiClientEnable').checked = true;
-    renderXuiInboundOptions('xuiClientInboundIds', selectedIds, targetBackendId);
-    document.getElementById('addXuiClientModal').style.display = 'block';
-}
-
-async function createXuiClient() {
-    if (!ensureXuiBackendSelected()) return;
-
-    const email = document.getElementById('xuiClientEmail').value.trim();
-    const inboundIds = getSelectedNumberValues('xuiClientInboundIds');
-    if (!email) {
-        alert('请填写客户端 Email / 唯一标识');
-        return;
-    }
-    if (!inboundIds.length) {
-        alert('请至少选择一个入站节点');
-        return;
-    }
-
-    const payload = {
-        email,
-        sub_id: document.getElementById('xuiClientSubId').value.trim(),
-        total_gb: document.getElementById('xuiClientTotalGb').value,
-        expiry_days: document.getElementById('xuiClientExpiryDays').value,
-        limit_ip: document.getElementById('xuiClientLimitIp').value,
-        comment: document.getElementById('xuiClientComment').value.trim(),
-        enable: document.getElementById('xuiClientEnable').checked,
-        inbound_ids: inboundIds,
-        backend_id: currentXuiBackendId
-    };
-
-    try {
-        const response = await fetch('/api/xui/clients', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (data.success) {
-            closeModal('addXuiClientModal');
-            await loadXuiInbounds(currentXuiBackendId, { expand: true, withClients: false });
-            await loadXuiClients(currentXuiBackendId);
-        } else {
-            alert('创建失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
-}
-
-async function showEditXuiClientModal(email, backendId = currentXuiBackendId) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
-    setCurrentXuiBackendId(targetBackendId);
-    syncCurrentXuiInboundsFromGroup();
-    syncCurrentXuiClientsFromGroup();
-
-    if (!getXuiInboundGroup(targetBackendId).loaded) {
-        await loadXuiInbounds(targetBackendId, { expand: true, withClients: false });
-    }
-
-    const client = getXuiClientsForBackend(targetBackendId).find(item => item.email === email);
-    if (!client) {
-        alert('客户端不存在');
-        return;
-    }
-
-    currentXuiEditClientEmail = email;
-    currentXuiEditClientBackendId = targetBackendId;
-    document.getElementById('editXuiClientEmailLabel').textContent = email;
-    document.getElementById('editXuiClientUsageLabel').textContent =
-        `${formatBytes(client.traffic?.used || 0)} / ${client.totalGB ? formatBytes(client.totalGB) : '不限'}`;
-    document.getElementById('editXuiClientTotalGb').value = xuiBytesToGb(client.totalGB);
-    document.getElementById('editXuiClientExpiryDays').value = xuiDaysFromExpiry(client.expiryTime);
-    document.getElementById('editXuiClientLimitIp').value = client.limitIp || 0;
-    document.getElementById('editXuiClientComment').value = client.comment || '';
-    document.getElementById('editXuiClientEnable').checked = client.enable !== false;
-    renderXuiInboundOptions('editXuiClientInboundIds', client.inboundIds || [], targetBackendId);
-    document.getElementById('editXuiClientModal').style.display = 'block';
-}
-
-async function saveXuiClientEdit() {
-    if (!currentXuiEditClientEmail) return;
-    const targetBackendId = currentXuiEditClientBackendId || currentXuiBackendId;
-    if (!targetBackendId) return;
-
-    const payload = {
-        total_gb: document.getElementById('editXuiClientTotalGb').value,
-        expiry_days: document.getElementById('editXuiClientExpiryDays').value,
-        limit_ip: document.getElementById('editXuiClientLimitIp').value,
-        comment: document.getElementById('editXuiClientComment').value.trim(),
-        enable: document.getElementById('editXuiClientEnable').checked,
-        inbound_ids: getSelectedNumberValues('editXuiClientInboundIds'),
-        backend_id: targetBackendId
-    };
-
-    try {
-        const response = await fetch(`/api/xui/clients/${encodeURIComponent(currentXuiEditClientEmail)}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
-        if (data.success) {
-            closeModal('editXuiClientModal');
-            await loadXuiInbounds(targetBackendId, { expand: true, withClients: false });
-            await loadXuiClients(targetBackendId);
-        } else {
-            alert('保存失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    }
-}
-
-async function deleteXuiClient(email, backendId = currentXuiBackendId) {
-    const targetBackendId = Number(backendId || currentXuiBackendId);
-    if (!targetBackendId) return;
-    if (!confirm(`确定要删除客户端 ${email} 吗？`)) return;
-
-    try {
-        const response = await fetch(`/api/xui/clients/${encodeURIComponent(email)}?${xuiBackendQueryFor(targetBackendId)}`, { method: 'DELETE' });
-        const data = await response.json();
-        if (data.success) {
-            await loadXuiInbounds(targetBackendId, { expand: true, withClients: false });
-            await loadXuiClients(targetBackendId);
-        } else {
-            alert('删除失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
-}
-
-// ============ 管理员设置============
+// ============ 管理员设置 ============
 
 async function loadAdminProfile() {
     try {
-        const response = await fetch('/api/admin/profile');
-        const data = await response.json();
-        
-        document.getElementById('current-username').textContent = data.username;
-        document.getElementById('account-created').textContent = data.created_at;
+        const data = await api('/api/admin/profile');
+        if (data?.username) setSessionUsername(data.username);
+        $('account-created').textContent = data?.created_at || '-';
     } catch (error) {
-        console.error('加载管理员信息失败', error);
+        $('account-created').textContent = '加载失败';
+        reportError(error, '加载管理员信息失败');
     }
 }
 
 async function changePassword() {
-    const currentPassword = document.getElementById('current-password').value.trim();
-    const newPassword = document.getElementById('new-password').value.trim();
-    const confirmPassword = document.getElementById('confirm-password').value.trim();
-    
-    // 验证输入
-    if (!currentPassword || !newPassword || !confirmPassword) {
-        alert('请填写完整信息');
-        return;
-    }
-    
-    if (newPassword.length < 6) {
-        alert('新密码至少需要 6 位字符');
-        return;
-    }
-    
-    if (newPassword !== confirmPassword) {
-        alert('两次输入的新密码不一致');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/admin/change-password', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                current_password: currentPassword,
-                new_password: newPassword
-            })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            // 清空表单
-            document.getElementById('current-password').value = '';
-            document.getElementById('new-password').value = '';
-            document.getElementById('confirm-password').value = '';
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('修改失败: ' + error.message);
-    }
+    const currentPassword = $('current-password').value;
+    const newPassword = $('new-password').value;
+    const confirmPassword = $('confirm-password').value;
+    if (!currentPassword || !newPassword || !confirmPassword) return warn('请填写完整信息');
+    if (newPassword.length < 6) return warn('新密码至少需要 6 位字符');
+    if (newPassword !== confirmPassword) return warn('两次输入的新密码不一致');
+    await api('/api/admin/change-password', {
+        method: 'POST',
+        body: { current_password: currentPassword, new_password: newPassword }
+    });
+    ['current-password', 'new-password', 'confirm-password'].forEach(id => { $(id).value = ''; });
+    notify.success('密码已修改');
 }
 
 async function changeUsername() {
-    const newUsername = document.getElementById('new-username').value.trim();
-    const password = document.getElementById('username-password').value.trim();
-    
-    // 验证输入
-    if (!newUsername || !password) {
-        alert('请填写完整信息');
-        return;
-    }
-    
-    if (newUsername.length < 3) {
-        alert('用户名至少需要 3 位字符');
-        return;
-    }
-    
-    if (!confirm('确定要修改用户名吗？修改后需要使用新用户名登录。')) {
-        return;
-    }
-    
+    const newUsername = $('new-username').value.trim();
+    const password = $('username-password').value;
+    if (!newUsername || !password) return warn('请填写完整信息');
+    if (newUsername.length < 3) return warn('用户名至少需要 3 位字符');
+    const ok = await confirmDialog({
+        title: '修改用户名', message: '确定要修改用户名吗？修改后需要使用新用户名登录。', confirmText: '修改'
+    });
+    if (!ok) return;
+    await api('/api/admin/change-username', {
+        method: 'POST',
+        body: { new_username: newUsername, password }
+    });
+    setSessionUsername(newUsername);
+    $('new-username').value = '';
+    $('username-password').value = '';
+    notify.success('用户名已修改');
+}
+
+async function logout() {
     try {
-        const response = await fetch('/api/admin/change-username', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                new_username: newUsername,
-                password: password
-            })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            // 更新显示
-            document.getElementById('current-username').textContent = newUsername;
-            document.querySelector('.admin-name').textContent = '👤 ' + newUsername;
-            // 清空表单
-            document.getElementById('new-username').value = '';
-            document.getElementById('username-password').value = '';
-        } else {
-            alert('❌ ' + data.message);
-        }
+        await api('/logout', { method: 'POST' });
     } catch (error) {
-        alert('修改失败: ' + error.message);
+        if (error.code !== 'unauthorized') throw error;
     }
+    location.href = '/login';
 }
 
 // ============ 模板管理 ============
 
-async function loadTemplates() {
-    try {
-        const response = await fetch('/api/templates');
-        allTemplates = await response.json();
-        
-        const tbody = document.querySelector('#templates-table tbody');
-        tbody.innerHTML = '';
-        
-        allTemplates.forEach(template => {
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td><strong>${template.name}</strong></td>
-                <td>${template.description || '-'}</td>
-                <td><span class="badge badge-info">${template.usage_count} 次</span></td>
-                <td>${template.is_default ? '<span class="badge badge-success">默认</span>' : '-'}</td>
-                <td>${template.created_at}</td>
-                <td class="action-buttons">
-                    <button class="btn btn-primary btn-small" onclick="showEditTemplateModal(${template.id})">编辑</button>
-                    ${!template.is_default ? `<button class="btn btn-success btn-small" onclick="setDefaultTemplate(${template.id})">设为默认</button>` : ''}
-                    <button class="btn btn-danger btn-small" onclick="deleteTemplate(${template.id})">删除</button>
-                </td>
-            `;
-            tbody.appendChild(row);
-        });
-    } catch (error) {
-        console.error('加载模板失败:', error);
-    }
+function loadTemplates() {
+    const tbody = tbodyOf('templates-table');
+    return loadResource({
+        key: 'templates', url: '/api/templates', state: templateState, tbody, colspan: 6,
+        apply: data => {
+            templateState.items = Array.isArray(data) ? data : [];
+            renderRows(tbody, templateState.items, R.templateRow, {
+                colspan: 6, empty: '暂无模板，点击右上角创建或导入模板'
+            });
+        }
+    });
 }
 
 function showAddTemplateModal() {
-    document.getElementById('templateName').value = '';
-    document.getElementById('templateDescription').value = '';
-    document.getElementById('templateContent').value = '';
-    document.getElementById('addTemplateModal').style.display = 'block';
+    $('templateName').value = '';
+    $('templateDescription').value = '';
+    $('templateContent').value = '';
+    openModal('addTemplateModal');
 }
 
 async function addTemplate() {
-    const name = document.getElementById('templateName').value.trim();
-    const description = document.getElementById('templateDescription').value.trim();
-    const content = document.getElementById('templateContent').value.trim();
-    
-    if (!name || !content) {
-        alert('请填写模板名称和内容');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/templates', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, description, content })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('addTemplateModal');
-            loadTemplates();
-            loadStats();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
+    const name = $('templateName').value.trim();
+    const description = $('templateDescription').value.trim();
+    const content = $('templateContent').value.trim();
+    if (!name || !content) return warn('请填写模板名称和内容');
+    await api('/api/templates', { method: 'POST', body: { name, description, content } });
+    closeModal('addTemplateModal');
+    notify.success('模板已创建');
+    refresh(['templates', 'stats']);
 }
 
 async function showEditTemplateModal(templateId) {
-    currentEditTemplateId = templateId;
-    
-    try {
-        const response = await fetch(`/api/templates/${templateId}`);
-        const template = await response.json();
-        
-        document.getElementById('editTemplateName').value = template.name;
-        document.getElementById('editTemplateDescription').value = template.description || '';
-        document.getElementById('editTemplateContent').value = template.content;
-        document.getElementById('editTemplateModal').style.display = 'block';
-    } catch (error) {
-        alert('加载模板失败: ' + error.message);
-    }
+    const template = await api(`/api/templates/${encodeURIComponent(templateId)}`);
+    templateState.editId = Number(templateId);
+    $('editTemplateName').value = template.name || '';
+    $('editTemplateDescription').value = template.description || '';
+    $('editTemplateContent').value = template.content || '';
+    openModal('editTemplateModal');
 }
 
 async function saveTemplateEdit() {
-    const name = document.getElementById('editTemplateName').value.trim();
-    const description = document.getElementById('editTemplateDescription').value.trim();
-    const content = document.getElementById('editTemplateContent').value.trim();
-    
-    if (!name || !content) {
-        alert('请填写模板名称和内容');
-        return;
-    }
-    
-    try {
-        const response = await fetch(`/api/templates/${currentEditTemplateId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, description, content })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('editTemplateModal');
-            loadTemplates();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('保存失败: ' + error.message);
-    }
+    const name = $('editTemplateName').value.trim();
+    const description = $('editTemplateDescription').value.trim();
+    const content = $('editTemplateContent').value.trim();
+    if (!name || !content) return warn('请填写模板名称和内容');
+    await api(`/api/templates/${encodeURIComponent(templateState.editId)}`, {
+        method: 'PUT', body: { name, description, content }
+    });
+    closeModal('editTemplateModal');
+    notify.success('模板已保存');
+    refresh(['templates']);
 }
 
 async function deleteTemplate(templateId) {
-    if (!confirm('确定要删除此模板吗？')) return;
-    
-    try {
-        const response = await fetch(`/api/templates/${templateId}`, {
-            method: 'DELETE'
-        });
-        
-        if (response.ok) {
-            const data = await response.json();
-            if (data.success) {
-                loadTemplates();
-                loadStats();
-            } else {
-                alert('❌ ' + data.message);
-            }
-        } else {
-            // 处理 400 状态码
-            const data = await response.json();
-            alert('❌ ' + (data.message || '删除失败'));
-        }
-    } catch (error) {
-        console.error('删除模板错误:', error);
-        alert('删除失败: ' + error.message);
-    }
+    const ok = await confirmDialog({ title: '删除模板', message: '确定要删除此模板吗？', confirmText: '删除', danger: true });
+    if (!ok) return;
+    showResponseWarning(await api(`/api/templates/${encodeURIComponent(templateId)}`, { method: 'DELETE' }));
+    notify.success('模板已删除');
+    refresh(['templates', 'stats', 'users']);
 }
 
 async function setDefaultTemplate(templateId) {
-    try {
-        const response = await fetch(`/api/templates/${templateId}/set-default`, {
-            method: 'POST'
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            loadTemplates();
-        } else {
-            alert('❌ 设置失败');
-        }
-    } catch (error) {
-        alert('设置失败: ' + error.message);
-    }
+    await api(`/api/templates/${encodeURIComponent(templateId)}/set-default`, { method: 'POST' });
+    notify.success('已设为默认模板');
+    refresh(['templates', 'users']);
 }
-
-// 导入配置文件相关
-let importFileContent = '';
 
 function showImportTemplateModal() {
-    document.getElementById('importTemplateName').value = '';
-    document.getElementById('importTemplateDescription').value = '';
-    document.getElementById('importTemplateFile').value = '';
-    document.getElementById('importPreviewContainer').style.display = 'none';
-    document.getElementById('importTemplatePreview').value = '';
-    document.getElementById('importTemplateBtn').disabled = true;
-    importFileContent = '';
-    document.getElementById('importTemplateModal').style.display = 'block';
+    $('importTemplateName').value = '';
+    $('importTemplateDescription').value = '';
+    $('importTemplateFile').value = '';
+    setVisible($('importPreviewContainer'), false);
+    $('importTemplatePreview').value = '';
+    $('importTemplateBtn').disabled = true;
+    templateState.importContent = '';
+    openModal('importTemplateModal');
 }
 
-function handleTemplateFileSelect(event) {
-    const file = event.target.files[0];
+function handleTemplateFileSelect() {
+    const file = this.el.files && this.el.files[0];
+    const importButton = $('importTemplateBtn');
     if (!file) {
-        importFileContent = '';
-        document.getElementById('importTemplateBtn').disabled = true;
-        document.getElementById('importPreviewContainer').style.display = 'none';
+        templateState.importContent = '';
+        importButton.disabled = true;
+        setVisible($('importPreviewContainer'), false);
         return;
     }
-    
     const reader = new FileReader();
-    reader.onload = function(e) {
-        importFileContent = e.target.result;
-        
-        // 显示预览（前50行）
-        const lines = importFileContent.split('\n');
-        const preview = lines.slice(0, 50).join('\n');
-        document.getElementById('importTemplatePreview').value = preview +
-            (lines.length > 50 ? '\n\n... 还有 ' + (lines.length - 50) + ' 行' : '');
-        document.getElementById('importPreviewContainer').style.display = 'block';
-        
-        // 启用导入按钮
-        document.getElementById('importTemplateBtn').disabled = false;
-        
-        if (!document.getElementById('importTemplateName').value) {
-            const filename = file.name.replace(/\.(yaml|yml)$/i, '');
-            document.getElementById('importTemplateName').value = filename;
+    reader.onload = () => {
+        templateState.importContent = String(reader.result || '');
+        const lines = templateState.importContent.split('\n');
+        $('importTemplatePreview').value = lines.slice(0, 50).join('\n')
+            + (lines.length > 50 ? `\n\n... 还有 ${lines.length - 50} 行` : '');
+        setVisible($('importPreviewContainer'), true);
+        importButton.disabled = false;
+        if (!$('importTemplateName').value) {
+            $('importTemplateName').value = file.name.replace(/\.(yaml|yml)$/i, '');
         }
     };
-    
-    reader.onerror = function() {
-        alert('读取文件失败');
-        document.getElementById('importTemplateBtn').disabled = true;
+    reader.onerror = () => {
+        notify.error('读取文件失败');
+        importButton.disabled = true;
     };
-    
     reader.readAsText(file, 'UTF-8');
 }
 
 async function importTemplateFromFile() {
-    const name = document.getElementById('importTemplateName').value.trim();
-    const description = document.getElementById('importTemplateDescription').value.trim();
-    
-    if (!name) {
-        alert('请填写模板名称');
-        return;
-    }
-    
-    if (!importFileContent) {
-        alert('请选择配置文件');
-        return;
-    }
-    
-    try {
-        const response = await fetch('/api/templates/import', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                name: name,
-                description: description,
-                content: importFileContent
-            })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('importTemplateModal');
-            loadTemplates();
-            loadStats();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('导入失败: ' + error.message);
-    }
+    const name = $('importTemplateName').value.trim();
+    const description = $('importTemplateDescription').value.trim();
+    if (!name) return warn('请填写模板名称');
+    if (!templateState.importContent) return warn('请选择配置文件');
+    await api('/api/templates/import', {
+        method: 'POST', body: { name, description, content: templateState.importContent }
+    });
+    closeModal('importTemplateModal');
+    notify.success('配置文件已导入为模板');
+    refresh(['templates', 'stats']);
 }
 
-// ============ 节点编辑功能 ============
+// ============ 节点编辑 / 手动创建 ============
 
 async function showEditNodeModal(nodeId) {
-    currentEditNodeId = nodeId;
-    
-    // 获取节点信息
-    try {
-        const response = await fetch(`/api/nodes/${nodeId}/detail`);
-        const node = await response.json();
-        
-        if (!node) {
-            alert('节点不存在');
-            return;
-        }
-        
-        // 保存协议类型（用于保存时使用）
-        currentEditNodeProtocol = node.protocol;
-        
-        // 填充基本信息
-        document.getElementById('editNodeName').value = node.name;
-        document.getElementById('editNodeProtocol').value = node.protocol.toUpperCase();
-        
-        // 生成配置字段
-        const fieldsContainer = document.getElementById('editNodeConfigFields');
-        fieldsContainer.innerHTML = '';
-        
-        renderNodeConfigFields(fieldsContainer, node.protocol, node.config);
-        
-        document.getElementById('editNodeModal').style.display = 'block';
-    } catch (error) {
-        alert('加载节点信息失败: ' + error.message);
-    }
+    const node = await api(`/api/nodes/${encodeURIComponent(nodeId)}/detail`);
+    if (!node) return warn('节点不存在');
+    nodeState.editId = Number(nodeId);
+    nodeState.editProtocol = node.protocol;
+    $('editNodeName').value = node.name || '';
+    $('editNodeProtocol').value = String(node.protocol || '').toUpperCase();
+    const fieldsContainer = $('editNodeConfigFields');
+    fieldsContainer.replaceChildren();
+    renderNodeConfigFields(fieldsContainer, node.protocol, node.config || {});
+    openModal('editNodeModal');
 }
 
 async function saveNodeEdit() {
-    const name = document.getElementById('editNodeName').value.trim();
-    
-    if (!name) {
-        alert('节点名称不能为空');
-        return;
-    }
-    
-    // 收集配置数据
+    const name = $('editNodeName').value.trim();
+    if (!name) return warn('节点名称不能为空');
     const config = collectNodeConfig('editNodeConfigFields');
     config.name = name;
-    config.type = currentEditNodeProtocol; // 添加协议类型
-    
-    try {
-        const response = await fetch(`/api/nodes/${currentEditNodeId}/config`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('editNodeModal');
-            // 刷新所有相关数据
-            loadNodes();
-            loadUsers();
-            loadSubscriptions();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('更新失败: ' + error.message);
-    }
+    config.type = nodeState.editProtocol;
+    await api(`/api/nodes/${encodeURIComponent(nodeState.editId)}/config`, { method: 'PUT', body: { config } });
+    closeModal('editNodeModal');
+    notify.success('节点已保存');
+    refresh(['nodes', 'users', 'subscriptions']);
 }
 
-// ============ 手动创建节点功能 ============
-
 function showManualCreateNodeModal() {
-    // 填充订阅选择下拉框
-    const select = document.getElementById('manualNodeSubscription');
-    select.innerHTML = '<option value="">不归属任何分组</option>';
-    allSubscriptions.forEach(sub => {
-        const option = document.createElement('option');
-        option.value = sub.id;
-        option.textContent = sub.name;
-        select.appendChild(option);
-    });
-    
-    // 重置表单
-    document.getElementById('manualNodeName').value = '';
-    document.getElementById('manualNodeProtocol').value = '';
-    document.getElementById('manualNodeConfigFields').innerHTML = '';
-    
-    document.getElementById('manualCreateNodeModal').style.display = 'block';
+    fillSubscriptionSelect('manualNodeSubscription');
+    $('manualNodeName').value = '';
+    $('manualNodeProtocol').value = '';
+    $('manualNodeConfigFields').replaceChildren();
+    openModal('manualCreateNodeModal');
 }
 
 function updateManualNodeFields() {
-    const protocol = document.getElementById('manualNodeProtocol').value;
-    const fieldsContainer = document.getElementById('manualNodeConfigFields');
-    
-    if (!protocol) {
-        fieldsContainer.innerHTML = '';
-        return;
-    }
-    
-    fieldsContainer.innerHTML = '';
-    renderNodeConfigFields(fieldsContainer, protocol, {});
+    const protocol = $('manualNodeProtocol').value;
+    const fieldsContainer = $('manualNodeConfigFields');
+    fieldsContainer.replaceChildren();
+    if (protocol) renderNodeConfigFields(fieldsContainer, protocol, {});
 }
 
 async function createManualNode() {
-    const name = document.getElementById('manualNodeName').value.trim();
-    const protocol = document.getElementById('manualNodeProtocol').value;
-    const subscription_id = document.getElementById('manualNodeSubscription').value || null;
-    
-    if (!name) {
-        alert('请输入节点名称');
-        return;
-    }
-    
-    if (!protocol) {
-        alert('请选择协议类型');
-        return;
-    }
-    
-    // 收集配置数据
+    const name = $('manualNodeName').value.trim();
+    const protocol = $('manualNodeProtocol').value;
+    const subscription_id = $('manualNodeSubscription').value || null;
+    if (!name) return warn('请输入节点名称');
+    if (!protocol) return warn('请选择协议类型');
     const config = collectNodeConfig('manualNodeConfigFields');
     config.name = name;
     config.type = protocol;
-    
-    try {
-        const response = await fetch('/api/nodes/manual-create', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config, subscription_id })
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            closeModal('manualCreateNodeModal');
-            loadNodes();
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('❌ ' + data.message);
-        }
-    } catch (error) {
-        alert('创建失败: ' + error.message);
-    }
+    await api('/api/nodes/manual-create', { method: 'POST', body: { config, subscription_id } });
+    closeModal('manualCreateNodeModal');
+    notify.success('节点已创建');
+    refreshAfterNodeChange();
 }
 
 // ============ 节点配置字段渲染 ============
@@ -5519,7 +4439,11 @@ function renderNodeConfigFields(container, protocol, config) {
         const label = document.createElement('label');
         label.textContent = field.label;
         if (field.required) {
-            label.innerHTML += ' <span style="color: red;">*</span>';
+            const marker = document.createElement('span');
+            marker.className = 'required-marker';
+            marker.setAttribute('aria-hidden', 'true');
+            marker.textContent = ' *';
+            label.appendChild(marker);
         }
         formGroup.appendChild(label);
         
@@ -5555,8 +4479,10 @@ function renderNodeConfigFields(container, protocol, config) {
             if (field.placeholder) input.placeholder = field.placeholder;
         }
         
-        input.id = `node-field-${field.key}`;
+        input.id = `${container.id}-${field.key}`;
         input.dataset.key = field.key;
+        if (field.required) input.required = true;
+        label.htmlFor = input.id;
         
         formGroup.appendChild(input);
         
@@ -5565,17 +4491,18 @@ function renderNodeConfigFields(container, protocol, config) {
             const uuidBtn = document.createElement('button');
             uuidBtn.type = 'button';
             uuidBtn.className = 'btn btn-secondary btn-small';
+            uuidBtn.classList.add('uuid-generate-btn');
             uuidBtn.textContent = '🎲 生成UUID';
-            uuidBtn.style.marginTop = '5px';
-            uuidBtn.onclick = function() {
+            uuidBtn.addEventListener('click', () => {
                 input.value = generateUUID();
-            };
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            });
             formGroup.appendChild(uuidBtn);
         }
         
         if (field.description) {
             const desc = document.createElement('small');
-            desc.style.color = '#666';
+            desc.className = 'form-hint';
             desc.textContent = field.description;
             formGroup.appendChild(desc);
         }
@@ -5835,438 +4762,207 @@ function getProtocolFields(protocol) {
 
     return protocolSpecificFields[protocol] || commonFields;
 }
-// ============ 工具函数 ============
 
 function generateUUID() {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-        const r = Math.random() * 16 | 0;
-        const v = c === 'x' ? r : (r & 0x3 | 0x8);
-        return v.toString(16);
-    });
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-// 点击模态框外部关闭
-window.onclick = function(event) {
-    if (event.target.classList.contains('modal')) {
-        event.target.style.display = 'none';
-    }
-}
 
-// ============ 链式代理管理 ============
+// ============ 链式代理 ============
 
-async function loadRelayNodes() {
-    try {
-        const response = await fetch('/api/nodes');
-        const nodes = await response.json();
-        
-        // 筛选出链式节点：旧的 relay 协议或新的 dialer-proxy 方式
-        const relayNodes = nodes.filter(n => n.protocol === 'relay' || n.dialer_proxy);
-        
-        const tbody = document.querySelector('#relay-nodes-table tbody');
-        tbody.innerHTML = '';
-        
-        if (relayNodes.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #999;">暂无链式节点，点击右上角按钮创建</td></tr>';
-            return;
-        }
-        
-        const nodeDetailsPromises = relayNodes.map(node =>
-            fetch(`/api/nodes/${node.id}/detail`)
-                .then(res => res.json())
-                .catch(error => {
-                    console.error('获取节点配置失败:', error);
-                    return { config: {} };
-                })
-        );
-        
-        const nodeDetails = await Promise.all(nodeDetailsPromises);
-        
-        relayNodes.forEach((node, index) => {
-            const config = nodeDetails[index].config || {};
-            // 显示链式路径：旧方式（proxies 数组，新方式（dialer-proxy）
-            let proxyChain = '-';
-            if (config.proxies && Array.isArray(config.proxies)) {
-                proxyChain = config.proxies.join(' → ');
-            } else if (config['dialer-proxy']) {
-                proxyChain = `${config['dialer-proxy']} → ${node.name}`;
+/**
+ * 渲染链式节点表。优先使用 /api/nodes 返回的 node.chain；
+ * 仅在既无 chain 也无 dialer_proxy（旧 relay 协议）时回退请求节点详情。
+ */
+async function renderRelayNodes(ticket) {
+    const tbody = relayTbody();
+    const relayNodes = nodeState.items.filter(node => node.protocol === 'relay' || node.dialer_proxy);
+    const configs = new Map();
+    const missing = relayNodes.filter(node => (node.chain === undefined || node.chain === null) && !node.dialer_proxy);
+    if (missing.length) {
+        await Promise.all(missing.map(async node => {
+            try {
+                const detail = await api(`/api/nodes/${encodeURIComponent(node.id)}/detail`, { signal: ticket.signal });
+                configs.set(Number(node.id), detail?.config || null);
+            } catch (error) {
+                if (isAbortError(error)) throw error;
+                configs.set(Number(node.id), null);
             }
-            
-            // 显示所有关联的用户
-            const userBadges = node.user_names && node.user_names.length > 0
-                ? node.user_names.map(name => `<span class="badge badge-success" style="margin-right: 4px;">${name}</span>`).join('')
-                : '<span class="badge badge-secondary">未分配</span>';
-            
-            // 订阅名称显示为badge
-            const subscriptionBadge = node.subscription_name === '手动添加'
-                ? '<span class="badge badge-secondary">手动添加</span>'
-                : `<span class="badge badge-primary">${node.subscription_name}</span>`;
-            
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td><strong>${node.name}</strong></td>
-                <td><code style="font-size: 12px;">${proxyChain}</code></td>
-                <td>${subscriptionBadge}</td>
-                <td>${userBadges}</td>
-                <td class="action-buttons">
-                    <button class="btn btn-primary btn-small" onclick="renameNode(${node.id}, '${node.name.replace(/'/g, "\\'")}')">📝 重命名</button>
-                    <button class="btn btn-danger btn-small" onclick="deleteRelayNode(${node.id})">删除</button>
-                </td>
-            `;
-            tbody.appendChild(row);
-        });
-    } catch (error) {
-        console.error('加载链式节点失败:', error);
+        }));
+        if (!ticket.isCurrent()) return;
     }
+    renderRows(tbody, relayNodes, node => R.relayRow(node, R.describeChain(node, configs.get(Number(node.id)))), {
+        colspan: 5, empty: '暂无链式节点，点击右上角按钮创建'
+    });
 }
 
 function showCreateRelayModal() {
-    // 填充订阅选择下拉框
-    const select = document.getElementById('relayNodeSubscription');
-    select.innerHTML = '<option value="">不归属任何分组</option>';
-    allSubscriptions.forEach(sub => {
-        const option = document.createElement('option');
-        option.value = sub.id;
-        option.textContent = sub.name;
-        select.appendChild(option);
-    });
-    
-    // 清空命名模板
-    document.getElementById('relayNodeNameTemplate').value = '';
-    
-    // 重置 UDP 选项（默认不启用）
-    document.getElementById('relayEnableUdp').checked = false;
-    
-    // 渲染前置和后置节点列表
+    fillSubscriptionSelect('relayNodeSubscription');
+    $('relayNodeNameTemplate').value = '';
+    $('relayEnableUdp').checked = false;
     renderRelayNodeSelections();
-    
-    document.getElementById('createRelayModal').style.display = 'block';
+    openModal('createRelayModal');
 }
 
 function renderRelayNodeSelections() {
-    // 筛选出可用节点：非 relay 协议且没有 dialer-proxy 的节点
-    const availableNodes = allNodes.filter(node => node.protocol !== 'relay' && !node.dialer_proxy);
-    
-    // 渲染前置节点
-    const frontContainer = document.getElementById('relayFrontNodes');
-    frontContainer.innerHTML = '';
-    
-    availableNodes.forEach(node => {
-        const div = document.createElement('div');
-        div.className = 'node-item';
-        div.style.marginBottom = '8px';
-        div.style.cursor = 'pointer';
-        div.innerHTML = `
-            <input type="checkbox" class="relay-front-checkbox" value="${node.id}" onchange="updateRelayCount()" style="margin-right: 8px;">
-            <div class="node-item-info" style="flex: 1;">
-                <div class="node-item-name">${node.name}</div>
-                <div class="node-item-meta">${node.protocol.toUpperCase()}  • ${node.subscription_name}</div>
-            </div>
-        `;
-        
-        div.onclick = function(e) {
-            if (e.target.type !== 'checkbox') {
-                const checkbox = div.querySelector('input');
-                checkbox.checked = !checkbox.checked;
-                updateRelayCount();
+    const availableNodes = nodeState.items.filter(node => node.protocol !== 'relay' && !node.dialer_proxy);
+    [['relayFrontNodes', 'relay-front-checkbox', 'relay-front'], ['relayBackNodes', 'relay-back-checkbox', 'relay-back']]
+        .forEach(([containerId, inputClass, idPrefix]) => {
+            const container = $(containerId);
+            if (!availableNodes.length) {
+                containerState(container, 'empty', { message: '暂无可用节点' });
+                return;
             }
-        };
-        
-        frontContainer.appendChild(div);
-    });
-    
-    // 渲染后置节点
-    const backContainer = document.getElementById('relayBackNodes');
-    backContainer.innerHTML = '';
-    
-    availableNodes.forEach(node => {
-        const div = document.createElement('div');
-        div.className = 'node-item';
-        div.style.marginBottom = '8px';
-        div.style.cursor = 'pointer';
-        div.innerHTML = `
-            <input type="checkbox" class="relay-back-checkbox" value="${node.id}" onchange="updateRelayCount()" style="margin-right: 8px;">
-            <div class="node-item-info" style="flex: 1;">
-                <div class="node-item-name">${node.name}</div>
-                <div class="node-item-meta">${node.protocol.toUpperCase()}  • ${node.subscription_name}</div>
-            </div>
-        `;
-        
-        div.onclick = function(e) {
-            if (e.target.type !== 'checkbox') {
-                const checkbox = div.querySelector('input');
-                checkbox.checked = !checkbox.checked;
-                updateRelayCount();
-            }
-        };
-        
-        backContainer.appendChild(div);
-    });
-    
+            container.innerHTML = availableNodes.map(node => R.nodeSelectionItem(node, {
+                inputClass, changeAction: 'updateRelayCount', idPrefix
+            })).join('');
+        });
+    updateRelayCount();
+}
+
+function toggleAllRelayCheckboxes(selector) {
+    const checkboxes = Array.from(document.querySelectorAll(selector));
+    const allChecked = checkboxes.length > 0 && checkboxes.every(checkbox => checkbox.checked);
+    checkboxes.forEach(checkbox => { checkbox.checked = !allChecked; });
     updateRelayCount();
 }
 
 function toggleAllFrontNodes() {
-    const checkboxes = document.querySelectorAll('.relay-front-checkbox');
-    const allChecked = Array.from(checkboxes).every(cb => cb.checked);
-    
-    checkboxes.forEach(cb => {
-        cb.checked = !allChecked;
-    });
-    
-    updateRelayCount();
+    toggleAllRelayCheckboxes('.relay-front-checkbox');
 }
 
 function toggleAllBackNodes() {
-    const checkboxes = document.querySelectorAll('.relay-back-checkbox');
-    const allChecked = Array.from(checkboxes).every(cb => cb.checked);
-    
-    checkboxes.forEach(cb => {
-        cb.checked = !allChecked;
-    });
-    
-    updateRelayCount();
+    toggleAllRelayCheckboxes('.relay-back-checkbox');
 }
 
 function updateRelayCount() {
-    const frontChecked = document.querySelectorAll('.relay-front-checkbox:checked');
-    const backChecked = document.querySelectorAll('.relay-back-checkbox:checked');
-    
-    const frontCount = frontChecked.length;
-    const backCount = backChecked.length;
-    const totalCount = frontCount * backCount;
-    
-    document.getElementById('frontNodeCount').textContent = frontCount;
-    document.getElementById('backNodeCount').textContent = backCount;
-    document.getElementById('relayGenerateCount').textContent = totalCount;
+    const frontCount = document.querySelectorAll('.relay-front-checkbox:checked').length;
+    const backCount = document.querySelectorAll('.relay-back-checkbox:checked').length;
+    $('frontNodeCount').textContent = String(frontCount);
+    $('backNodeCount').textContent = String(backCount);
+    $('relayGenerateCount').textContent = String(frontCount * backCount);
 }
 
 async function batchCreateRelayNodes() {
-    const nameTemplate = document.getElementById('relayNodeNameTemplate').value.trim();
-    const subscription_id = document.getElementById('relayNodeSubscription').value || null;
-    const enableUdp = document.getElementById('relayEnableUdp').checked;
-    
-    // 获取选中的前置和后置节点
-    const frontCheckboxes = document.querySelectorAll('.relay-front-checkbox:checked');
-    const backCheckboxes = document.querySelectorAll('.relay-back-checkbox:checked');
-    
-    const frontNodeIds = Array.from(frontCheckboxes).map(cb => parseInt(cb.value));
-    const backNodeIds = Array.from(backCheckboxes).map(cb => parseInt(cb.value));
-    
-    // 验证
-    if (frontNodeIds.length === 0) {
-        alert('请至少选择一个前置节点');
-        return;
-    }
-    
-    if (backNodeIds.length === 0) {
-        alert('请至少选择一个后置节点');
-        return;
-    }
-    
-    // 获取节点信息（需要完整配置）
-    const frontNodes = frontNodeIds.map(id => allNodes.find(n => n.id === id)).filter(n => n);
-    const backNodes = backNodeIds.map(id => allNodes.find(n => n.id === id)).filter(n => n);
-    
+    const nameTemplate = $('relayNodeNameTemplate').value.trim();
+    const subscription_id = $('relayNodeSubscription').value || null;
+    const enableUdp = $('relayEnableUdp').checked;
+    const pick = selector => Array.from(document.querySelectorAll(`${selector}:checked`))
+        .map(checkbox => nodeState.items.find(node => Number(node.id) === Number(checkbox.value)))
+        .filter(Boolean);
+    const frontNodes = pick('.relay-front-checkbox');
+    const backNodes = pick('.relay-back-checkbox');
+    if (!frontNodes.length) return warn('请至少选择一个前置节点');
+    if (!backNodes.length) return warn('请至少选择一个后置节点');
+
     const totalCount = frontNodes.length * backNodes.length;
-    
-    if (!confirm(`确定要生成 ${totalCount} 个链式节点吗？\n\n组合方式：\n${frontNodes.length} 个前置节点 × ${backNodes.length} 个后置节点 = ${totalCount} 个链式节点\nUDP支持：${enableUdp ? '已启用' : '已禁用'}\n\n注意：将使用 dialer-proxy 方式创建`)) {
-        return;
-    }
-    
-    // 生成所有组合 - 使用 dialer-proxy 方式
-    const dialerProxyConfigs = [];
-    for (const frontNode of frontNodes) {
-        for (const backNode of backNodes) {
-            // 生成节点名称
-            let nodeName;
-            if (nameTemplate) {
-                nodeName = nameTemplate
-                    .replace(/\[前置\]/g, frontNode.name)
-                    .replace(/\[后置\]/g, backNode.name);
-            } else {
-                nodeName = `${frontNode.name}-${backNode.name}`;
-            }
-            
-            // 构建 dialer-proxy 配置：复制后置节点配置，添加 dialer-proxy 指向前置节点
-            const dialerConfig = {
-                name: nodeName,
-                backNodeId: backNode.id,
-                frontNodeId: frontNode.id,
-                enableUdp: enableUdp
-            };
-            
-            dialerProxyConfigs.push(dialerConfig);
-        }
-    }
-    
-    try {
-        // 调用批量创建API - 使用新的 dialer-proxy 方式
-        const response = await fetch('/api/nodes/batch-dialer-proxy', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-                configs: dialerProxyConfigs,
-                subscription_id: subscription_id
-            })
+    const ok = await confirmDialog({
+        title: '批量生成链式节点',
+        message: `确定要生成 ${totalCount} 个链式节点吗？\n\n组合方式：${frontNodes.length} 个前置节点 × ${backNodes.length} 个后置节点 = ${totalCount} 个链式节点\nUDP 支持：${enableUdp ? '已启用' : '已禁用'}\n\n注意：将使用 dialer-proxy 方式创建`,
+        confirmText: '生成'
+    });
+    if (!ok) return;
+
+    const configs = [];
+    frontNodes.forEach(frontNode => {
+        backNodes.forEach(backNode => {
+            const name = nameTemplate
+                ? nameTemplate.replace(/\[前置\]/g, frontNode.name).replace(/\[后置\]/g, backNode.name)
+                : `${frontNode.name}-${backNode.name}`;
+            configs.push({ name, backNodeId: backNode.id, frontNodeId: frontNode.id, enableUdp });
         });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            alert(`✅ 成功创建 ${data.count} 个链式节点（dialer-proxy 方式）！`);
-            closeModal('createRelayModal');
-            loadRelayNodes();
-            loadNodes();
-            loadSubscriptions();
-            loadUsers();
-            loadStats();
-        } else {
-            alert('❌ 创建失败: ' + data.message);
-        }
-    } catch (error) {
-        alert('❌ 创建失败: ' + error.message);
-    }
+    });
+    const data = await api('/api/nodes/batch-dialer-proxy', { method: 'POST', body: { configs, subscription_id } });
+    closeModal('createRelayModal');
+    notify.success(`成功创建 ${data?.count ?? configs.length} 个链式节点（dialer-proxy 方式）`);
+    refreshAfterNodeChange();
 }
 
 async function deleteRelayNode(id) {
-    if (!confirm('确定要删除此链式节点吗？')) return;
-    
-    try {
-        const response = await fetch(`/api/nodes/${id}`, {
-            method: 'DELETE'
-        });
-        
-        if (response.ok) {
-            loadRelayNodes();
-            loadNodes(); // 刷新所有节点列表
-            loadSubscriptions(); // 刷新订阅列表以更新节点数
-            loadUsers(); // 刷新用户列表以更新节点数
-            loadStats();
-        } else {
-            alert('删除失败');
-        }
-    } catch (error) {
-        alert('删除失败: ' + error.message);
-    }
+    const ok = await confirmDialog({ title: '删除链式节点', message: '确定要删除此链式节点吗？', confirmText: '删除', danger: true });
+    if (!ok) return;
+    showResponseWarning(await api(`/api/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+    notify.success('链式节点已删除');
+    refreshAfterNodeChange();
 }
 
-// ============ 节点排序功能 ============
+// ============ 动作注册与初始化 ============
 
-function editNodeOrder(nodeId, currentOrder) {
-    const newOrder = prompt('请输入新的排序数字（数字越小越靠前）:', currentOrder);
-    if (newOrder === null || newOrder === '') return;
-    
-    const orderNum = parseInt(newOrder);
-    if (isNaN(orderNum) || orderNum < 0) {
-        alert('请输入有效的数字（大于等于 0）');
-        return;
-    }
-    
-    updateNodeOrder(nodeId, orderNum);
-}
-
-async function updateNodeOrder(nodeId, order) {
-    try {
-        const response = await fetch(`/api/nodes/${nodeId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ order: parseInt(order) })
-        });
-        
-        if (response.ok) {
-            // 刷新节点列表以显示新的排序
-            loadNodes();
-        } else {
-            alert('更新排序失败');
-        }
-    } catch (error) {
-        alert('更新排序失败: ' + error.message);
-    }
-}
-
-let nodeOrderSaving = false;
-
-function setupNodeDragSorting(tbody) {
-    let draggedRow = null;
-    let originalRows = [];
-    let dropped = false;
-    const status = document.getElementById('nodeOrderStatus');
-
-    function restoreRows() {
-        originalRows.forEach(row => tbody.appendChild(row));
-    }
-
-    function clearDrag() {
-        if (draggedRow) draggedRow.classList.remove('node-dragging');
-        draggedRow = null;
-    }
-
-    tbody.querySelectorAll('.node-drag-handle').forEach(handle => {
-        handle.addEventListener('dragstart', event => {
-            if (nodeOrderSaving) {
-                event.preventDefault();
-                return;
-            }
-            draggedRow = handle.closest('tr');
-            originalRows = Array.from(tbody.rows);
-            dropped = false;
-            event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', draggedRow.dataset.nodeId);
-            draggedRow.classList.add('node-dragging');
-        });
-        handle.addEventListener('dragend', () => {
-            if (!dropped && draggedRow) restoreRows();
-            clearDrag();
-        });
+function registerDashboardActions() {
+    registerActions({
+        logout,
+        copyToClipboard: text => copyText(String(text)),
+        // 订阅
+        showAddSubscriptionModal, addSubscription, deleteSubscription, toggleSubscriptionEnabled,
+        rotateSubscriptionLink, showManageSubscriptionNodesModal, saveSubscriptionNodes,
+        // 节点
+        showAddNodeModal, showBatchImportModal, addNode, batchImportNodes, exportNode, renameNode, deleteNode,
+        toggleAllNodeSelection, updateBatchDeleteButton, batchDeleteNodes, moveNodeToPosition,
+        showEditNodeModal, saveNodeEdit, showManualCreateNodeModal, updateManualNodeFields, createManualNode,
+        // 链式
+        showCreateRelayModal, toggleAllFrontNodes, toggleAllBackNodes, updateRelayCount,
+        batchCreateRelayNodes, deleteRelayNode,
+        // 用户
+        showAddUserModal, addUser, showEditUserModal, syncCustomSlugEnabled, saveUserEdit, toggleUserStatus,
+        deleteUser, toggleUserOwnedNodes, saveUserOwnedNodeEndpoint, showAssignSubscriptionsModal,
+        saveUserSubscriptions, showAssignUserNodesModal, toggleUserNodeCreateForm, showUserNodeCreateMode,
+        refreshUserXuiClients, loadUserXuiBackendInbounds, createNodeForCurrentUser,
+        handleUserQuickBackendChange, syncUserQuickFieldsToEditor, randomizeUserQuickInboundPort,
+        toggleUserQuickFullConfig, createInboundForCurrentUser, updateUserXuiClient, deleteUserXuiClient,
+        // 模板
+        showAddTemplateModal, addTemplate, showEditTemplateModal, saveTemplateEdit, deleteTemplate,
+        setDefaultTemplate, showImportTemplateModal, handleTemplateFileSelect, importTemplateFromFile,
+        // 设置
+        changeUsername, changePassword,
+        // 3x-ui 后端
+        loadXuiDashboard, selectXuiBackend, showXuiBackendModal, toggleXuiAuthFields, testXuiBackendDraft,
+        confirmXuiBackend, deleteXuiBackend, testXuiBackendCard, toggleXuiInboundGroup,
+        retryXuiInbounds, retryXuiClients,
+        // 3x-ui 入站 / 客户端
+        showAddXuiInboundModal, createXuiInbound, showEditXuiInboundModal, saveXuiInboundEdit, deleteXuiInbound,
+        showAddXuiClientModal, createXuiClient, showEditXuiClientModal, saveXuiClientEdit, deleteXuiClient,
+        // 3x-ui 入站编辑器
+        switchXuiInboundEditorTab, regenerateXuiInboundPort, setXuiInboundSecurity, setXuiTlsCertMode,
+        fillXuiTlsCertFromBackend, clearXuiTlsCertificate, fetchXuiEchCertificate, clearXuiEchFields,
+        fillXuiVlessAuth, clearXuiVlessAuth, addXuiVlessFallback, fillXuiVlessFallbacks,
+        randomizeXuiRealityTarget, syncXuiRealitySniFromTarget, randomizeXuiRealityShortIds,
+        fetchXuiRealityCertificate, clearXuiRealityCertificate, fetchXuiMldsa65Seed, clearXuiMldsa65Seed,
+        updateXuiInboundAdvancedPreview, applyXuiInboundAdvancedJson, formatXuiInboundAdvancedJson
     });
-
-    tbody.ondragover = event => {
-        if (!draggedRow || nodeOrderSaving) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
-        const targetRow = event.target.closest('tr');
-        if (!targetRow || targetRow === draggedRow || targetRow.parentNode !== tbody) return;
-        const bounds = targetRow.getBoundingClientRect();
-        const insertBefore = event.clientY < bounds.top + bounds.height / 2;
-        tbody.insertBefore(draggedRow, insertBefore ? targetRow : targetRow.nextSibling);
-    };
-
-    tbody.ondrop = async event => {
-        if (!draggedRow || nodeOrderSaving) return;
-        event.preventDefault();
-        dropped = true;
-        clearDrag();
-        const nodeIds = Array.from(tbody.rows, row => Number(row.dataset.nodeId));
-        if (nodeIds.every((id, index) => id === Number(originalRows[index].dataset.nodeId))) return;
-
-        nodeOrderSaving = true;
-        tbody.closest('table').setAttribute('aria-busy', 'true');
-        status.textContent = '正在保存排序…';
-        try {
-            const response = await fetch('/api/nodes/reorder', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ node_ids: nodeIds })
-            });
-            if (!response.ok) {
-                const data = await response.json().catch(() => ({}));
-                throw new Error(data.message || '保存排序失败，请重试');
-            }
-            const nodesById = new Map(allNodes.map(node => [node.id, node]));
-            allNodes = nodeIds.map((id, order) => ({ ...nodesById.get(id), order }));
-            Array.from(tbody.rows).forEach((row, order) => {
-                const badge = row.querySelector('.order-badge');
-                badge.textContent = order;
-                badge.onclick = () => editNodeOrder(Number(row.dataset.nodeId), order);
-            });
-            status.textContent = '排序已保存';
-        } catch (error) {
-            restoreRows();
-            status.textContent = '保存失败，已恢复原顺序';
-            alert(error.message);
-        } finally {
-            nodeOrderSaving = false;
-            tbody.closest('table').removeAttribute('aria-busy');
-        }
-    };
 }
+
+function init() {
+    registerDashboardActions();
+    linkLabels(document);
+    bindXuiBackendDraftDirtyHandlers();
+    setupNodeSorting();
+    updateBatchDeleteButton();
+
+    window.addEventListener('hashchange', () => activateTab(tabFromHash()));
+    document.addEventListener('visibilitychange', () => xuiPoller.sync(true));
+
+    activateTab(tabFromHash());
+    refresh(['stats', 'subscriptions', 'nodes', 'users', 'templates']);
+    loadAdminProfile();
+    if (!isXuiTabActive()) {
+        // 后台加载后端列表（用户“快捷新建入站”需要），不拉取状态。
+        loadXuiBackendList()
+            .then(loaded => {
+                if (!loaded) return;
+                renderXuiBackendCards();
+                renderXuiInboundGroups();
+            })
+            .catch(error => { if (!isAbortError(error)) reportError(error, '加载 3x-ui 后端失败'); });
+    }
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();
+
+})();
