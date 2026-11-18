@@ -3,27 +3,40 @@
 Web 管理界面主程序
 """
 
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, make_response
-from storage import DATABASE_PATH
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, make_response
+from storage import DATABASE_PATH, INSTANCE_DIR, backup_database
 from models import db, Admin, Subscription, Node, User, UserNode, UserXuiClient, Template, XuiConfig
 from parsers import ProxyParser
 from generator import ClashConfigGenerator
+from sqlalchemy.orm import selectinload
 import os
+import sys
 import secrets
 import copy
 import base64
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import wraps
+from pathlib import Path
 import requests as req
-import io
 import hashlib
+import hmac
+import ipaddress
 import logging
 import json
 import re
+import socket
+import threading
 import time
 import uuid
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, urljoin, urlsplit
 import yaml
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - 仅生产 Linux 环境需要文件锁
+    fcntl = None
 
 try:
     from yaml import CDumper as YamlDumper
@@ -31,13 +44,19 @@ except ImportError:
     from yaml import Dumper as YamlDumper
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', secrets.token_hex(32))
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{DATABASE_PATH}'
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get('CLASHSHARE_SECURE_COOKIE') == '1'
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'hide_parameters': True}
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'hide_parameters': True, 'connect_args': {'timeout': 15}}
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=7)  # Session 保持 7 天
+
+if os.environ.get('CLASHSHARE_TRUST_PROXY') == '1':
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 db.init_app(app)
 
@@ -58,6 +77,89 @@ for logger in (app.logger, logging.getLogger('werkzeug'), logging.getLogger('wai
 SUBSCRIPTION_CACHE_MAX_SIZE = int(os.environ.get('SUBSCRIPTION_CACHE_MAX_SIZE', '256'))
 _subscription_cache = {}
 _subscription_cache_version = 0
+_subscription_cache_lock = threading.Lock()
+
+
+class ApiError(Exception):
+    """可安全返回给前端的业务错误（message 不含内部细节）。"""
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _error_json(message, status_code, **extra):
+    payload = {'success': False, 'message': message}
+    payload.update(extra)
+    return jsonify(payload), status_code
+
+
+@app.errorhandler(ApiError)
+def _handle_api_error(error):
+    return _error_json(error.message, error.status_code)
+
+
+@app.errorhandler(404)
+def _handle_not_found(error):
+    if request.path.startswith('/api/'):
+        return _error_json('资源不存在', 404)
+    return error
+
+
+@app.errorhandler(405)
+def _handle_method_not_allowed(error):
+    if request.path.startswith('/api/'):
+        return _error_json('不支持的请求方法', 405)
+    return error
+
+
+@app.errorhandler(500)
+def _handle_internal_error(error):
+    # Flask 已在调用本处理器前记录完整异常；这里只返回通用提示，不泄露内部细节。
+    if request.path.startswith('/api/'):
+        return _error_json('服务器内部错误，请查看服务日志', 500)
+    return 'Internal Server Error', 500
+
+
+def _internal_error_response(message='服务器内部错误，请查看服务日志', log_message='unhandled API error'):
+    """记录完整异常到日志，只把通用提示返回给客户端。"""
+    app.logger.exception(log_message)
+    return _error_json(message, 500)
+
+
+def _json_body():
+    """读取 JSON 请求体；空请求体返回 {}，非对象或格式错误时返回 400。"""
+    data = request.get_json(silent=True)
+    if data is None:
+        if request.get_data(cache=True).strip():
+            raise ApiError('请求体必须是 JSON 对象', 400)
+        return {}
+    if not isinstance(data, dict):
+        raise ApiError('请求体必须是 JSON 对象', 400)
+    return data
+
+
+_TRUE_STRINGS = {'1', 'true', 'yes', 'on', 'enable', 'enabled', 'y', 't'}
+_FALSE_STRINGS = {'0', 'false', 'no', 'off', 'disable', 'disabled', 'n', 'f', '', 'none', 'null'}
+
+
+def _parse_bool(value, default=False):
+    """把 JSON/表单里的布尔值安全转换为 bool；避免 bool("false") 为 True 的问题。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_STRINGS:
+            return True
+        if normalized in _FALSE_STRINGS:
+            return False
+        return default
+    return default
 
 
 def _dump_yaml_bytes(config):
@@ -75,37 +177,55 @@ def _dump_yaml_bytes(config):
 def _invalidate_subscription_cache(reason='api-write'):
     """清空订阅缓存。"""
     global _subscription_cache_version
-    _subscription_cache_version += 1
-    if _subscription_cache:
+    with _subscription_cache_lock:
+        _subscription_cache_version += 1
         _subscription_cache.clear()
-    app.logger.debug("subscription cache invalidated: reason=%s version=%s", reason, _subscription_cache_version)
+        version = _subscription_cache_version
+    app.logger.debug("subscription cache invalidated: reason=%s version=%s", reason, version)
+
+
+def _current_subscription_cache_version():
+    with _subscription_cache_lock:
+        return _subscription_cache_version
 
 
 def _get_subscription_cache(cache_type, entity_id):
     cache_key = (cache_type, entity_id)
-    cache_entry = _subscription_cache.get(cache_key)
-    if not cache_entry:
-        return None
+    with _subscription_cache_lock:
+        cache_entry = _subscription_cache.get(cache_key)
+        if not cache_entry:
+            return None
 
-    if cache_entry.get('version') != _subscription_cache_version:
-        _subscription_cache.pop(cache_key, None)
-        return None
+        if cache_entry.get('version') != _subscription_cache_version:
+            _subscription_cache.pop(cache_key, None)
+            return None
 
-    return cache_entry
-
-
-def _store_subscription_cache(cache_type, entity_id, cache_entry):
-    cache_entry['version'] = _subscription_cache_version
-
-    if SUBSCRIPTION_CACHE_MAX_SIZE <= 0:
         return cache_entry
 
-    if len(_subscription_cache) >= SUBSCRIPTION_CACHE_MAX_SIZE:
-        oldest_key = next(iter(_subscription_cache))
-        _subscription_cache.pop(oldest_key, None)
 
-    _subscription_cache[(cache_type, entity_id)] = cache_entry
-    return cache_entry
+def _store_subscription_cache(cache_type, entity_id, cache_entry, build_version=None):
+    """保存订阅缓存。
+
+    build_version 是开始构建订阅前读取的缓存版本；如果构建期间发生了写操作
+    （版本号变化），本次结果可能基于旧数据，只返回给当前请求而不写入缓存。
+    """
+    with _subscription_cache_lock:
+        current_version = _subscription_cache_version
+        if build_version is None:
+            build_version = current_version
+        cache_entry['version'] = build_version
+
+        if SUBSCRIPTION_CACHE_MAX_SIZE <= 0 or build_version != current_version:
+            return cache_entry
+
+        cache_key = (cache_type, entity_id)
+        _subscription_cache.pop(cache_key, None)
+        while len(_subscription_cache) >= SUBSCRIPTION_CACHE_MAX_SIZE:
+            oldest_key = next(iter(_subscription_cache))
+            _subscription_cache.pop(oldest_key, None)
+
+        _subscription_cache[cache_key] = cache_entry
+        return cache_entry
 
 
 class XuiApiError(Exception):
@@ -118,19 +238,43 @@ class XuiApiError(Exception):
         self.payload = payload
 
 
+def _parse_json_or_yaml(value):
+    """先按 JSON 解析（快且严格），失败再按 YAML 解析；无法解析时抛出 ValueError。"""
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return yaml.safe_load(value)
+    except yaml.YAMLError as error:
+        raise ValueError(str(error))
+
+
 def _safe_json_loads(value, fallback=None):
+    """容错解析 JSON/YAML。
+
+    返回值类型与 fallback 保持一致：期望 dict 时一定返回 dict，期望 list 时一定返回 list，
+    调用方可以放心使用 .get() / 遍历。
+    """
     if fallback is None:
         fallback = {}
+    expected_type = dict if isinstance(fallback, dict) else list if isinstance(fallback, list) else None
+
     if isinstance(value, (dict, list)):
-        return value
-    if not value:
+        result = value
+    elif not value:
         return fallback
-    if isinstance(value, str):
+    elif isinstance(value, (str, bytes)):
         try:
-            return yaml.safe_load(value) or fallback
-        except Exception:
+            result = _parse_json_or_yaml(value)
+        except ValueError:
             return fallback
-    return fallback
+    else:
+        return fallback
+
+    if result in (None, '') or (expected_type is not None and not isinstance(result, expected_type)):
+        return fallback
+    return result
 
 
 def _normalize_xui_base_url(base_url):
@@ -174,7 +318,7 @@ def _get_xui_config(config_id=None, create_default=False):
         except (TypeError, ValueError):
             raise XuiApiError('后端 ID 不正确', 400)
 
-        config = XuiConfig.query.get(config_id)
+        config = db.session.get(XuiConfig, config_id)
         if not config:
             raise XuiApiError('指定的 3x-ui 后端不存在', 404)
         return config
@@ -259,32 +403,73 @@ def _xui_parse_response(response):
 
 
 def _raise_xui_connection_error(error):
+    # 完整异常只写日志；返回给前端的信息不包含内部地址或堆栈细节。
+    app.logger.warning('3x-ui connection error: %r', error)
     if isinstance(error, req.exceptions.SSLError):
         raise XuiApiError(
-            f'HTTPS 证书校验失败：如果该 3x-ui 后端使用自签证书，请在新增/编辑后端时关闭“验证 HTTPS 证书”后重试。原始错误: {error}',
+            'HTTPS 证书校验失败：如果该 3x-ui 后端使用自签证书，请在新增/编辑后端时关闭“验证 HTTPS 证书”后重试。',
             502
         )
-    raise XuiApiError(f'无法连接 3x-ui: {error}', 502)
+    if isinstance(error, req.exceptions.Timeout):
+        raise XuiApiError('连接 3x-ui 超时，请检查面板地址和网络', 502)
+    raise XuiApiError(f'无法连接 3x-ui（{type(error).__name__}），请检查面板地址和网络', 502)
 
 
-def _xui_session(config):
+class _XuiConnInfo:
+    """3x-ui 连接参数的只读快照，避免在网络请求期间持有 ORM 对象/触发 autoflush。"""
+
+    __slots__ = ('id', 'base_url', 'auth_mode', 'username', 'password', 'api_token', 'verify_ssl', 'timeout')
+
+    def __init__(self, config):
+        self.id = getattr(config, 'id', None)
+        self.base_url = config.base_url
+        self.auth_mode = config.auth_mode
+        self.username = config.username
+        self.password = config.password
+        self.api_token = config.api_token
+        self.verify_ssl = bool(config.verify_ssl) if config.verify_ssl is not None else True
+        self.timeout = _xui_timeout(config)
+
+    def cache_key(self):
+        if not self.id:
+            return None  # 未保存的草稿配置不缓存会话
+        fingerprint = hashlib.sha256('\x00'.join(str(part) for part in (
+            self.base_url, self.auth_mode, self.username, self.password, self.api_token, self.verify_ssl
+        )).encode('utf-8')).hexdigest()
+        return (self.id, fingerprint)
+
+
+XUI_SESSION_MAX_AGE = 30 * 60
+_xui_session_cache = {}
+_xui_session_lock = threading.Lock()
+
+
+def _xui_drop_cached_session(key):
+    if key is None:
+        return
+    with _xui_session_lock:
+        entry = _xui_session_cache.pop(key, None)
+    if entry:
+        try:
+            entry[0].close()
+        except Exception:
+            pass
+
+
+def _xui_login_session(conn):
     session_obj = req.Session()
     session_obj.headers.update({'Accept': 'application/json'})
 
-    if config.auth_mode == 'token':
-        session_obj.headers.update({'Authorization': f'Bearer {config.api_token}'})
+    if conn.auth_mode == 'token':
+        session_obj.headers.update({'Authorization': f'Bearer {conn.api_token}'})
         return session_obj
 
-    login_payload = {
-        'username': config.username,
-        'password': config.password
-    }
     try:
         login_response = session_obj.post(
-            _join_xui_url(config.base_url, '/login'),
-            json=login_payload,
-            timeout=_xui_timeout(config),
-            verify=config.verify_ssl
+            _join_xui_url(conn.base_url, '/login'),
+            json={'username': conn.username, 'password': conn.password},
+            timeout=conn.timeout,
+            verify=conn.verify_ssl
         )
     except req.RequestException as e:
         _raise_xui_connection_error(e)
@@ -292,9 +477,9 @@ def _xui_session(config):
 
     try:
         csrf_response = session_obj.get(
-            _join_xui_url(config.base_url, '/csrf-token'),
-            timeout=_xui_timeout(config),
-            verify=config.verify_ssl
+            _join_xui_url(conn.base_url, '/csrf-token'),
+            timeout=conn.timeout,
+            verify=conn.verify_ssl
         )
         csrf_data = _xui_parse_response(csrf_response)
         csrf_token = _xui_obj(csrf_data)
@@ -309,42 +494,86 @@ def _xui_session(config):
     return session_obj
 
 
-def _xui_request(method, path, json_body=None, form_body=None, params=None, config_id=None):
-    config = _require_xui_config(config_id)
-    session_obj = _xui_session(config)
-    try:
-        response = session_obj.request(
-            method,
-            _join_xui_url(config.base_url, path),
-            json=json_body,
-            data=form_body,
-            params=params,
-            timeout=_xui_timeout(config),
-            verify=config.verify_ssl
-        )
-    except req.RequestException as e:
-        _raise_xui_connection_error(e)
+def _xui_get_session(conn, force_new=False):
+    """获取（或建立并缓存）某个后端的已登录 requests.Session。线程安全。"""
+    key = conn.cache_key()
+    if key is None:
+        return _xui_login_session(conn), None
 
-    return _xui_parse_response(response)
+    now = time.monotonic()
+    with _xui_session_lock:
+        entry = _xui_session_cache.get(key)
+        if entry and not force_new and now - entry[1] < XUI_SESSION_MAX_AGE:
+            return entry[0], key
+
+    session_obj = _xui_login_session(conn)
+    with _xui_session_lock:
+        # 同一后端的旧凭据会话全部淘汰（凭据修改后不再复用）。
+        for stale_key in [k for k in _xui_session_cache if k[0] == key[0] and k != key]:
+            stale = _xui_session_cache.pop(stale_key)
+            try:
+                stale[0].close()
+            except Exception:
+                pass
+        previous = _xui_session_cache.get(key)
+        _xui_session_cache[key] = (session_obj, now)
+    if previous and previous[0] is not session_obj:
+        try:
+            previous[0].close()
+        except Exception:
+            pass
+    return session_obj, key
+
+
+def _xui_response_needs_relogin(response):
+    if response.status_code in (401, 403):
+        return True
+    if response.status_code in (404, 200) and 'json' not in (response.headers.get('Content-Type') or '').lower():
+        # 会话过期时部分 3x-ui 版本会返回登录页 HTML 或 404 页面。
+        try:
+            response.json()
+            return False
+        except ValueError:
+            return True
+    return False
 
 
 def _xui_request_with_config(config, method, path, json_body=None, form_body=None, params=None):
+    """向指定 3x-ui 后端发请求；复用已登录会话，会话失效时自动重新登录一次。"""
     _validate_xui_config_ready(config)
-    session_obj = _xui_session(config)
-    try:
-        response = session_obj.request(
-            method,
-            _join_xui_url(config.base_url, path),
-            json=json_body,
-            data=form_body,
-            params=params,
-            timeout=_xui_timeout(config),
-            verify=config.verify_ssl
-        )
-    except req.RequestException as e:
-        _raise_xui_connection_error(e)
+    conn = config if isinstance(config, _XuiConnInfo) else _XuiConnInfo(config)
+    url = _join_xui_url(conn.base_url, path)
 
-    return _xui_parse_response(response)
+    for attempt in range(2):
+        session_obj, key = _xui_get_session(conn, force_new=attempt > 0)
+        try:
+            response = session_obj.request(
+                method,
+                url,
+                json=json_body,
+                data=form_body,
+                params=params,
+                timeout=conn.timeout,
+                verify=conn.verify_ssl
+            )
+        except req.RequestException as e:
+            _xui_drop_cached_session(key)
+            _raise_xui_connection_error(e)
+
+        if attempt == 0 and key is not None and conn.auth_mode == 'password' and _xui_response_needs_relogin(response):
+            _xui_drop_cached_session(key)
+            continue
+        if response.status_code in (401, 403):
+            _xui_drop_cached_session(key)
+        return _xui_parse_response(response)
+
+    raise XuiApiError('3x-ui 登录会话失效，请重试', 502)  # pragma: no cover
+
+
+def _xui_request(method, path, json_body=None, form_body=None, params=None, config_id=None):
+    with db.session.no_autoflush:
+        conn = _XuiConnInfo(_require_xui_config(config_id))
+    return _xui_request_with_config(conn, method, path, json_body=json_body, form_body=form_body, params=params)
 
 
 def _xui_error_response(error):
@@ -380,7 +609,7 @@ def _apply_xui_config_data(config, data):
         config.public_host = _normalize_public_host(base_url)
     config.auth_mode = auth_mode
     config.username = (data.get('username') or config.username or '').strip()
-    config.verify_ssl = bool(data.get('verify_ssl', True))
+    config.verify_ssl = _parse_bool(data.get('verify_ssl'), True if config.verify_ssl is None else bool(config.verify_ssl))
     config.timeout = timeout
 
     if data.get('password'):
@@ -470,13 +699,7 @@ def _parse_advanced_payload(raw_value):
 
 
 def _coerce_bool(value, default=False):
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {'1', 'true', 'yes', 'on', 'enable', 'enabled'}
-    return bool(value)
+    return _parse_bool(value, default)
 
 
 def _coerce_port(value, default=None):
@@ -519,8 +742,11 @@ def _new_reality_short_id():
 
 def _normalize_inbound_object_field(payload, key, default):
     value = payload.get(key)
-    if isinstance(value, str):
-        value = _safe_json_loads(value, default)
+    if isinstance(value, str) and value.strip():
+        try:
+            value = _parse_json_or_yaml(value)
+        except ValueError:
+            raise XuiApiError(f'{key} 不是有效的 JSON/YAML', 400)
     if value in (None, ''):
         value = copy.deepcopy(default)
     if not isinstance(value, dict):
@@ -900,7 +1126,7 @@ def _build_inbound_payload(data, existing=None):
         'settings': settings,
         'streamSettings': _default_stream_settings(network, security, data),
         'sniffing': {
-            'enabled': bool(data.get('sniffing_enabled', True)),
+            'enabled': _parse_bool(data.get('sniffing_enabled'), True),
             'destOverride': ['http', 'tls', 'quic', 'fakedns'],
             'metadataOnly': False,
             'routeOnly': False
@@ -933,9 +1159,11 @@ def _build_client_payload(data, existing=None):
     elif 'tgId' not in client:
         client['tgId'] = 0
     if data.get('enable') is not None:
-        client['enable'] = bool(data.get('enable'))
+        client['enable'] = _parse_bool(data.get('enable'), True)
     elif 'enable' not in client:
         client['enable'] = True
+    else:
+        client['enable'] = _parse_bool(client.get('enable'), True)
 
     if 'total_gb' in data:
         client['totalGB'] = _gb_to_bytes(data.get('total_gb'), client.get('totalGB', 0))
@@ -973,7 +1201,7 @@ def _normalize_xui_inbound(inbound):
         'protocol': inbound.get('protocol') or '',
         'port': inbound.get('port') or 0,
         'listen': inbound.get('listen') or '',
-        'enable': bool(inbound.get('enable', True)),
+        'enable': _parse_bool(inbound.get('enable'), True),
         'total': inbound.get('total') or 0,
         'up': inbound.get('up') or 0,
         'down': inbound.get('down') or 0,
@@ -1014,7 +1242,7 @@ def _normalize_xui_client(client, inbound_map=None, online_emails=None):
         'id': client.get('id'),
         'email': client.get('email') or '',
         'subId': client.get('subId') or '',
-        'enable': bool(client.get('enable', True)),
+        'enable': _parse_bool(client.get('enable'), True),
         'totalGB': total,
         'expiryTime': client.get('expiryTime') or 0,
         'limitIp': client.get('limitIp') or 0,
@@ -1063,8 +1291,13 @@ def _make_user_xui_client_email(user, inbound_id):
     return f'{_xui_identifier_slug(user.username)}-u{user.id}-in{int(inbound_id)}'
 
 
-def _make_user_xui_sub_id(user, inbound_id):
-    return f'{_make_user_xui_client_email(user, inbound_id)}-sub'
+def _new_xui_sub_id():
+    """3x-ui 订阅 subId：随机且不可预测（旧版本由用户名/ID/入站拼接，可被枚举）。"""
+    return secrets.token_urlsafe(16)
+
+
+def _is_legacy_predictable_sub_id(client_email, sub_id):
+    return bool(client_email and sub_id and sub_id == f'{client_email}-sub')
 
 
 def _xui_fetch_client_state(backend_id):
@@ -1195,18 +1428,50 @@ def _xui_inbound_missing_limit_fields(inbound):
     return any(field not in raw for field in ('enable', 'total', 'expiryTime', 'reset'))
 
 
+def _slim_inbound_for_cache(raw_inbound, client_email):
+    """只缓存生成订阅需要的入站字段：去掉 clientStats 以及同入站其他客户端的凭据。"""
+    raw = copy.deepcopy(raw_inbound) if isinstance(raw_inbound, dict) else {}
+    raw.pop('clientStats', None)
+    raw.pop('raw', None)
+    if 'settings' in raw:
+        settings = _safe_json_loads(raw.get('settings'), {})
+        if 'clients' in settings:
+            clients = settings.get('clients') if isinstance(settings.get('clients'), list) else []
+            settings['clients'] = [
+                client for client in clients
+                if isinstance(client, dict) and client.get('email') == client_email
+            ]
+        raw['settings'] = settings
+    return raw
+
+
 def _xui_inbound_cache_raw(mapping, inbound):
     raw = inbound.get('raw') if isinstance(inbound, dict) and isinstance(inbound.get('raw'), dict) else inbound
     raw = copy.deepcopy(raw) if isinstance(raw, dict) else {}
     existing = _safe_json_loads(mapping.raw_inbound, {})
-    if isinstance(existing, dict):
-        for field in ('enable', 'total', 'up', 'down', 'expiryTime', 'reset'):
-            if field not in raw and field in existing:
-                raw[field] = existing[field]
-    return raw
+    for field in ('enable', 'total', 'up', 'down', 'expiryTime', 'reset', 'settings', 'streamSettings', 'port', 'protocol'):
+        if field not in raw and field in existing:
+            raw[field] = existing[field]
+    return _slim_inbound_for_cache(raw, mapping.client_email)
 
 
-def _cache_user_xui_mapping(mapping, inbound=None, client=None):
+def _ledger_delta(previous, current):
+    """计算远端累计计数的增量；计数变小视为远端重置（重置流量/重建客户端），增量为新值。"""
+    previous = max(_int_or_zero(previous), 0)
+    current = max(_int_or_zero(current), 0)
+    if current >= previous:
+        return current - previous
+    return current
+
+
+def _adjust_user_traffic(user, delta):
+    if user is None or not delta:
+        return
+    user.traffic_used = max(0, int(user.traffic_used or 0) + int(delta))
+
+
+def _cache_user_xui_mapping(mapping, inbound=None, client=None, user=None):
+    """把远端入站/客户端状态写入本地映射缓存，并把流量增量计入用户账本。"""
     if inbound:
         raw_inbound = _xui_inbound_cache_raw(mapping, inbound)
         mapping.inbound_name = inbound.get('remark') or mapping.inbound_name
@@ -1215,22 +1480,36 @@ def _cache_user_xui_mapping(mapping, inbound=None, client=None):
 
     if client:
         traffic = client.get('traffic') or {}
+        up = max(_int_or_zero(traffic.get('up')), 0)
+        down = max(_int_or_zero(traffic.get('down')), 0)
+        delta = _ledger_delta(mapping.last_seen_up, up) + _ledger_delta(mapping.last_seen_down, down)
+        _adjust_user_traffic(user if user is not None else mapping.user, delta)
+        mapping.last_seen_up = up
+        mapping.last_seen_down = down
+
         mapping.sub_id = client.get('subId') or mapping.sub_id
         mapping.comment = client.get('comment') or mapping.comment
         mapping.flow = client.get('flow') or ''
-        mapping.limit_ip = int(client.get('limitIp') or 0)
-        mapping.enabled = bool(client.get('enable', True))
+        mapping.limit_ip = _int_or_zero(client.get('limitIp'))
+        mapping.enabled = _parse_bool(client.get('enable'), True)
         mapping.online = bool(client.get('online', False))
-        mapping.traffic_up = int(traffic.get('up') or 0)
-        mapping.traffic_down = int(traffic.get('down') or 0)
-        mapping.traffic_used = int(traffic.get('used') or 0)
+        mapping.traffic_up = up
+        mapping.traffic_down = down
+        mapping.traffic_used = up + down
         mapping.traffic_limit = _int_or_zero(client.get('totalGB'))
         mapping.expiry_time = _int_or_zero(client.get('expiryTime'))
-        mapping.raw_client = _json_dump(client.get('raw') or client)
+        mapping.raw_client = _json_dump(_slim_client_for_cache(client.get('raw') or client))
         mapping.last_error = None
         mapping.last_sync_at = datetime.utcnow()
 
     return mapping
+
+
+def _slim_client_for_cache(raw_client):
+    raw = dict(raw_client) if isinstance(raw_client, dict) else {}
+    for runtime_key in ('raw', 'inboundNames', 'remainingBytes'):
+        raw.pop(runtime_key, None)
+    return raw
 
 
 def _user_xui_inbound_state(mapping):
@@ -1244,7 +1523,7 @@ def _user_xui_inbound_state(mapping):
     now_ms = int(time.time() * 1000)
 
     return {
-        'enable': bool(inbound.get('enable', True)),
+        'enable': _parse_bool(inbound.get('enable'), True),
         'total': total,
         'up': up,
         'down': down,
@@ -1257,47 +1536,90 @@ def _user_xui_inbound_state(mapping):
     }
 
 
-def _fetch_xui_snapshot(backend_id, snapshots):
-    if backend_id not in snapshots:
-        try:
-            inbounds, clients = _xui_fetch_client_state(backend_id)
-            snapshots[backend_id] = (inbounds, clients)
-        except XuiApiError as error:
-            snapshots[backend_id] = error
-    result = snapshots[backend_id]
-    if isinstance(result, XuiApiError):
-        raise result
-    return result
+def _collect_xui_snapshots(mappings, snapshots=None):
+    """拉取映射涉及的所有后端快照（只读网络操作，期间不写数据库）。
 
-
-def _sync_user_xui_clients(user, snapshots=None):
+    snapshots[backend_id] 为 (inbound_map, client_map) 或 XuiApiError（该后端本轮不可用）。
+    """
     snapshots = {} if snapshots is None else snapshots
-    mappings = list(user.xui_clients)
+    needed = {}
     for mapping in mappings:
-        try:
-            inbounds, clients = _fetch_xui_snapshot(mapping.backend_id, snapshots)
-            inbound = inbounds.get(mapping.inbound_id)
-            client = clients.get(mapping.client_email)
-            if not inbound or not client or (
-                client['inboundIds'] and mapping.inbound_id not in _coerce_int_list(client['inboundIds'])
-            ):
-                mapping.enabled = False
-                mapping.online = False
-                mapping.last_error = '远端入站或客户端不存在，或客户端已移出此入站'
-                continue
-            if _xui_inbound_missing_limit_fields(inbound):
-                try:
-                    inbound = _normalize_xui_inbound(_xui_fetch_inbound_raw_by_id(mapping.backend_id, mapping.inbound_id))
-                    inbounds[mapping.inbound_id] = inbound
-                except XuiApiError:
-                    pass
-            _cache_user_xui_mapping(mapping, inbound, client)
-        except XuiApiError as error:
-            mapping.last_error = error.message
+        needed.setdefault(mapping.backend_id, set()).add(_int_or_zero(mapping.inbound_id))
 
-    if mappings:
-        _recalculate_user_traffic_used(user)
-        db.session.commit()
+    with db.session.no_autoflush:
+        for backend_id, inbound_ids in needed.items():
+            if backend_id not in snapshots:
+                try:
+                    snapshots[backend_id] = _xui_fetch_client_state(backend_id)
+                except XuiApiError as error:
+                    app.logger.warning('3x-ui 后端 %s 同步失败: %s', backend_id, error.message)
+                    snapshots[backend_id] = error
+                    continue
+            snapshot = snapshots[backend_id]
+            if isinstance(snapshot, XuiApiError):
+                continue
+            inbounds = snapshot[0]
+            for inbound_id in inbound_ids:
+                inbound = inbounds.get(inbound_id)
+                if not inbound or inbound.get('_full_fetch_failed') or not _xui_inbound_missing_limit_fields(inbound):
+                    continue
+                try:
+                    inbounds[inbound_id] = _normalize_xui_inbound(_xui_fetch_inbound_raw_by_id(backend_id, inbound_id))
+                except XuiApiError as error:
+                    inbound['_full_fetch_failed'] = True
+                    app.logger.warning('获取 3x-ui 完整入站失败: backend=%s inbound=%s error=%s',
+                                       backend_id, inbound_id, error.message)
+    return snapshots
+
+
+def _apply_xui_snapshot_to_mapping(mapping, snapshot, user=None):
+    """返回 'ok' | 'missing' | 'error'。
+
+    只有远端明确表示客户端/入站不存在或已移出入站时才禁用映射；后端暂时不可达时保留
+    上次成功同步的快照继续提供订阅，只记录 last_error。
+    """
+    if snapshot is None or isinstance(snapshot, XuiApiError):
+        message = snapshot.message if isinstance(snapshot, XuiApiError) else '后端未同步'
+        mapping.last_error = f'同步失败（继续使用上次成功同步的数据）: {message}'
+        return 'error'
+
+    inbounds, clients = snapshot
+    inbound_id = _int_or_zero(mapping.inbound_id)
+    inbound = inbounds.get(inbound_id)
+    client = clients.get(mapping.client_email)
+    client_inbound_ids = []
+    if client and client.get('inboundIds'):
+        try:
+            client_inbound_ids = _coerce_int_list(client.get('inboundIds'))
+        except XuiApiError:
+            client_inbound_ids = []
+    if not inbound or not client or (client_inbound_ids and inbound_id not in client_inbound_ids):
+        mapping.enabled = False
+        mapping.online = False
+        mapping.last_error = '远端入站或客户端不存在，或客户端已移出此入站'
+        mapping.last_sync_at = datetime.utcnow()
+        return 'missing'
+
+    _cache_user_xui_mapping(mapping, inbound, client, user=user)
+    return 'ok'
+
+
+def _sync_user_xui_clients(user, snapshots=None, statuses=None):
+    """用远端快照刷新用户的全部 3x-ui 映射。
+
+    不提交事务（调用方负责 commit）。调用前不应有已 flush 的写操作，避免在网络 I/O 期间持有
+    SQLite 写锁；本函数在 no_autoflush 下运行。
+    """
+    mappings = list(user.xui_clients)
+    if not mappings:
+        return []
+    snapshots = _collect_xui_snapshots(mappings, snapshots)
+    with db.session.no_autoflush:
+        for mapping in mappings:
+            previous_enabled = bool(mapping.enabled)
+            status = _apply_xui_snapshot_to_mapping(mapping, snapshots.get(mapping.backend_id), user=user)
+            if statuses is not None:
+                statuses[mapping.id] = (status, previous_enabled)
     return mappings
 
 
@@ -1311,45 +1633,200 @@ def _xui_client_within_limits(mapping):
     return not (expired or exhausted)
 
 
-def _refresh_managed_clients():
-    snapshots = {}
-    user_ids = [row[0] for row in db.session.query(UserXuiClient.user_id).distinct()]
-    for user_id in user_ids:
-        user = db.session.get(User, user_id)
-        if not user:
+def _plan_managed_client_actions(user, mappings, statuses, snapshots):
+    """根据用户状态/额度与 desired_enabled 计算需要下发到 3x-ui 的动作（不做网络请求）。"""
+    actions = []
+    allowed = bool(user.enabled) and _user_within_quota(user)
+    for mapping in mappings:
+        status, previous_enabled = statuses.get(mapping.id, ('error', mapping.enabled))
+        if status != 'ok':
             continue
-        mappings = _sync_user_xui_clients(user, snapshots)
-        allowed = user.enabled and _user_within_quota(user)
-        for mapping in mappings:
-            if mapping.last_error:
+
+        remote_enabled = bool(mapping.enabled)
+        target = None
+        clear_desired = False
+        if not allowed:
+            if remote_enabled:
+                if mapping.desired_enabled is None:
+                    mapping.desired_enabled = True  # 额度/启用状态恢复后需要重新启用
+                else:
+                    mapping.last_error = '检测到面板中启用了被 ClashShare 限制的客户端，已重新禁用'
+                target = False
+        else:
+            desired = mapping.desired_enabled
+            if desired is None:
+                if previous_enabled and not remote_enabled and _xui_client_within_limits(mapping):
+                    mapping.last_error = '该客户端已在 3x-ui 面板中被手动禁用，ClashShare 不会自动重新启用'
+            elif bool(desired) == remote_enabled:
+                mapping.desired_enabled = None
+            elif desired and not _xui_client_within_limits(mapping):
+                pass  # 客户端自身已到期/超额，等待管理员调整
+            else:
+                target = bool(desired)
+                clear_desired = True
+
+        if target is not None:
+            actions.append({
+                'type': 'set_enabled', 'mapping_id': mapping.id, 'backend_id': mapping.backend_id,
+                'email': mapping.client_email, 'enable': target, 'clear_desired': clear_desired,
+            })
+
+        snapshot = snapshots.get(mapping.backend_id)
+        remote_client = None
+        if isinstance(snapshot, tuple):
+            remote_client = snapshot[1].get(mapping.client_email)
+        remote_sub_id = (remote_client or {}).get('subId') or mapping.sub_id
+        if _is_legacy_predictable_sub_id(mapping.client_email, remote_sub_id):
+            actions.append({
+                'type': 'rotate_sub_id', 'mapping_id': mapping.id, 'backend_id': mapping.backend_id,
+                'email': mapping.client_email,
+            })
+    return actions
+
+
+def _xui_client_credentials_present(payload, protocol):
+    protocol = (protocol or '').lower()
+    if protocol in {'vless', 'vmess'}:
+        client_id = payload.get('id')
+        return isinstance(client_id, str) and client_id.strip() and not client_id.strip().isdigit()
+    if protocol in {'trojan', 'shadowsocks', 'hysteria2'}:
+        return bool(payload.get('password')) or protocol == 'shadowsocks'
+    return True
+
+
+def _rotate_managed_client_sub_id(mapping_id):
+    """把旧版可预测的 subId 换成随机值：先改远端，再改本地；可重复执行。"""
+    mapping = db.session.get(UserXuiClient, mapping_id)
+    if mapping is None:
+        return False
+    email = mapping.client_email
+    backend_id = mapping.backend_id
+    raw_inbound = _safe_json_loads(mapping.raw_inbound, {})
+    inbound_for_credentials = {
+        'protocol': mapping.inbound_protocol,
+        'settings': _safe_json_loads(raw_inbound.get('settings'), {}),
+    }
+    cached_client = _safe_json_loads(mapping.raw_client, {})
+    db.session.rollback()  # 结束读事务，网络请求期间不持有任何数据库锁
+
+    current = _xui_obj(_xui_request('GET', f'/panel/api/clients/get/{quote_plus(email)}', config_id=backend_id))
+    current_client = current.get('client') if isinstance(current, dict) and isinstance(current.get('client'), dict) else {}
+    if not current_client:
+        current_client = cached_client
+    if not _is_legacy_predictable_sub_id(email, current_client.get('subId')):
+        new_sub_id = current_client.get('subId')  # 远端已轮换（例如上次本地提交失败），只需同步本地
+    else:
+        new_sub_id = _new_xui_sub_id()
+        payload = _build_client_payload({'email': email, 'sub_id': new_sub_id}, current_client)
+        existing_inbound_client = _xui_find_inbound_client(inbound_for_credentials, email)
+        for key in ('id', 'password', 'method'):
+            if not payload.get(key) and existing_inbound_client.get(key):
+                payload[key] = existing_inbound_client[key]
+        if isinstance(payload.get('id'), int):
+            inbound_id_value = existing_inbound_client.get('id')
+            if isinstance(inbound_id_value, str) and inbound_id_value.strip():
+                payload['id'] = inbound_id_value
+        if not _xui_client_credentials_present(payload, inbound_for_credentials['protocol']):
+            app.logger.warning('跳过 subId 轮换：无法确认客户端 %s 的现有凭据，避免误改客户端 UUID/密码', email)
+            return False
+        _xui_request('POST', f'/panel/api/clients/update/{quote_plus(email)}', json_body=payload, config_id=backend_id)
+        app.logger.warning('已将 3x-ui 客户端 %s 的可预测 subId 轮换为随机值', email)
+
+    mapping = db.session.get(UserXuiClient, mapping_id)
+    if mapping is not None and new_sub_id:
+        mapping.sub_id = new_sub_id
+        raw_client = _safe_json_loads(mapping.raw_client, {})
+        raw_client['subId'] = new_sub_id
+        mapping.raw_client = _json_dump(raw_client)
+        db.session.commit()
+    return True
+
+
+def _execute_managed_client_action(action):
+    if action['type'] == 'rotate_sub_id':
+        return _rotate_managed_client_sub_id(action['mapping_id'])
+
+    suffix = 'bulkEnable' if action['enable'] else 'bulkDisable'
+    _xui_request('POST', f'/panel/api/clients/{suffix}',
+                 json_body={'emails': [action['email']]}, config_id=action['backend_id'])
+    mapping = db.session.get(UserXuiClient, action['mapping_id'])
+    if mapping is not None:
+        mapping.enabled = action['enable']
+        if not action['enable']:
+            mapping.online = False
+        if action['clear_desired']:
+            mapping.desired_enabled = None
+        db.session.commit()
+    return True
+
+
+def _refresh_managed_clients():
+    """后台同步全部受管 3x-ui 客户端。
+
+    1. 先拉取所有后端快照（纯网络，不写库）；
+    2. 逐用户应用快照、计算账本与需要的远端动作，每个用户一个短事务，单个用户出错不影响其他用户；
+    3. 逐个执行远端动作，成功后用短事务更新本地状态。
+    """
+    summary = {'users': 0, 'mappings': 0, 'errors': 0, 'backend_errors': {}, 'actions': 0, 'action_errors': 0}
+    mappings = UserXuiClient.query.order_by(UserXuiClient.id).all()
+    summary['mappings'] = len(mappings)
+    user_ids = sorted({mapping.user_id for mapping in mappings})
+    snapshots = _collect_xui_snapshots(mappings)
+    db.session.rollback()
+    for backend_id, snapshot in snapshots.items():
+        if isinstance(snapshot, XuiApiError):
+            summary['backend_errors'][backend_id] = snapshot.message
+
+    actions = []
+    for user_id in user_ids:
+        try:
+            user = db.session.get(User, user_id)
+            if user is None:
                 continue
-            if mapping.desired_enabled is None:
-                if allowed:
-                    continue
-                mapping.desired_enabled = bool(mapping.enabled)
-                db.session.commit()
-            enable = bool(allowed and mapping.desired_enabled and _xui_client_within_limits(mapping))
-            if enable == mapping.enabled:
-                continue
-            suffix = 'bulkEnable' if enable else 'bulkDisable'
-            try:
-                _xui_request('POST', f'/panel/api/clients/{suffix}',
-                             json_body={'emails': [mapping.client_email]}, config_id=mapping.backend_id)
-                mapping.enabled = enable
-                if not enable:
-                    mapping.online = False
-            except XuiApiError as error:
-                mapping.last_error = error.message
-                app.logger.warning('3x-ui 用户状态同步失败，绑定 ID=%s: %s', mapping.id, error.message)
+            statuses = {}
+            user_mappings = _sync_user_xui_clients(user, snapshots, statuses)
+            actions.extend(_plan_managed_client_actions(user, user_mappings, statuses, snapshots))
             db.session.commit()
+            summary['users'] += 1
+        except Exception:
+            db.session.rollback()
+            summary['errors'] += 1
+            app.logger.exception('同步用户 %s 的 3x-ui 客户端失败', user_id)
+
+    for action in actions:
+        try:
+            _execute_managed_client_action(action)
+            summary['actions'] += 1
+        except Exception as error:
+            db.session.rollback()
+            summary['action_errors'] += 1
+            message = error.message if isinstance(error, XuiApiError) else '内部错误，详见服务日志'
+            if isinstance(error, XuiApiError):
+                app.logger.warning('3x-ui 客户端状态下发失败，绑定 ID=%s: %s', action['mapping_id'], message)
+            else:
+                app.logger.exception('3x-ui 客户端状态下发失败，绑定 ID=%s', action['mapping_id'])
+            try:
+                mapping = db.session.get(UserXuiClient, action['mapping_id'])
+                if mapping is not None:
+                    mapping.last_error = f'下发到 3x-ui 失败: {message}'
+                    db.session.commit()
+            except Exception:
+                db.session.rollback()
+                app.logger.exception('记录同步错误失败')
+
+    summary['errors'] += summary['action_errors']
+    return summary
 
 
 def _active_user_xui_clients(user):
+    """订阅中可用的 3x-ui 映射。
+
+    不因“同步过期”而丢弃：后端暂时不可达时继续使用最后一次成功同步的快照；只有远端明确
+    禁用/删除、或客户端/入站已到期/超额时才排除。
+    """
     result = []
     for mapping in getattr(user, 'xui_clients', []) or []:
         if not mapping.enabled or not _xui_client_within_limits(mapping):
-            continue
-        if not mapping.last_sync_at or datetime.utcnow() - mapping.last_sync_at > timedelta(minutes=5):
             continue
         inbound_state = _user_xui_inbound_state(mapping)
         if not inbound_state['enable']:
@@ -1414,7 +1891,8 @@ def _serialize_user_xui_client(mapping):
         'subscription_effective_host': subscription_host or default_host,
         'subscription_effective_port': subscription_port or inbound_port,
         'last_sync_at': mapping.last_sync_at.strftime('%Y-%m-%d %H:%M:%S') if mapping.last_sync_at else None,
-        'last_error': mapping.last_error or ''
+        'last_error': mapping.last_error or '',
+        'desired_enabled': mapping.desired_enabled,
     }
 
 
@@ -1496,7 +1974,7 @@ def _apply_xui_stream_to_proxy(proxy, stream_settings):
         if servername:
             proxy['servername'] = servername
         if tls_settings.get('allowInsecure') is not None:
-            proxy['skip-cert-verify'] = bool(tls_settings.get('allowInsecure'))
+            proxy['skip-cert-verify'] = _parse_bool(tls_settings.get('allowInsecure'), False)
         fingerprint = tls_settings.get('fingerprint')
         if fingerprint:
             proxy['client-fingerprint'] = fingerprint
@@ -1559,8 +2037,9 @@ def _xui_mapping_to_proxy(mapping):
         'name': name,
         'type': protocol,
         'server': server,
-        'port': int(getattr(mapping, 'subscription_port', 0) or raw_inbound.get('port') or 0),
-        'udp': True
+        'port': _int_or_zero(getattr(mapping, 'subscription_port', 0) or raw_inbound.get('port')),
+        'udp': True,
+        '__alias_suffix': f'#x{mapping.id}',
     }
     if not proxy['port']:
         raise XuiApiError('3x-ui 入站缺少端口', 400)
@@ -1649,9 +2128,33 @@ def _ensure_xui_client_credentials(client_payload, inbound):
     return client_payload
 
 
-def _create_user_xui_client_mapping(user, backend_id, inbound, client_data, client_map=None, created_remote_emails=None):
+def _mapping_display_name(mapping):
+    return mapping.display_name or mapping.inbound_name or mapping.client_email
+
+
+def _unique_mapping_display_name(user, desired_name, exclude_mapping_id=None, reserved=None):
+    taken = {
+        _mapping_display_name(mapping)
+        for mapping in user.xui_clients
+        if mapping.id != exclude_mapping_id
+    }
+    taken |= set(reserved or ())
+    name = desired_name
+    index = 2
+    while name in taken:
+        name = f'{desired_name} ({index})'
+        index += 1
+    return name
+
+
+def _plan_user_xui_client(user, backend_id, inbound, client_data, client_map=None, reserved_names=None):
+    """校验并准备一个“用户-入站”客户端。不写数据库、不发远端请求。
+
+    如果 3x-ui 已存在同一确定性 Email 且属于该入站、而本地没有映射（上次删除/创建中途失败
+    留下的孤儿客户端），则接管它而不是报错。
+    """
     client_data = client_data or {}
-    inbound_id = int(inbound.get('id') or 0)
+    inbound_id = _int_or_zero(inbound.get('id'))
     if inbound_id <= 0:
         raise XuiApiError('入站 ID 不正确', 502)
 
@@ -1659,67 +2162,134 @@ def _create_user_xui_client_mapping(user, backend_id, inbound, client_data, clie
     if not supported:
         raise XuiApiError(reason, 400)
 
-    existing = UserXuiClient.query.filter_by(
-        user_id=user.id,
-        backend_id=backend_id,
-        inbound_id=inbound_id
-    ).first()
-    if existing:
+    if UserXuiClient.query.filter_by(user_id=user.id, backend_id=backend_id, inbound_id=inbound_id).first():
         raise XuiApiError(f'用户已绑定入站 {inbound.get("remark") or inbound_id}', 400)
 
     email = _make_user_xui_client_email(user, inbound_id)
-    if client_map is not None and email in client_map:
-        raise XuiApiError(f'3x-ui 已存在客户端 {email}', 400)
+    if UserXuiClient.query.filter_by(backend_id=backend_id, client_email=email).first():
+        raise XuiApiError(f'本地已存在客户端映射 {email}', 409)
 
     comment = (client_data.get('comment') or '').strip()
     if not comment:
         comment = f'用户 {user.username} / 入站 {inbound.get("remark") or inbound_id}'
+    display_name = (client_data.get('display_name') or '').strip() or f'{user.username}-{inbound.get("remark") or inbound_id}'
+    display_name = _unique_mapping_display_name(user, display_name, reserved=reserved_names)
+    if reserved_names is not None:
+        reserved_names.add(display_name)
+
+    desired = _parse_bool(client_data.get('enable'), True)
+    allowed = bool(user.enabled) and _user_within_quota(user)
+    plan = {
+        'inbound': inbound, 'inbound_id': inbound_id, 'email': email, 'comment': comment,
+        'display_name': display_name, 'desired': desired, 'adopt': False,
+    }
+
+    remote_client = (client_map or {}).get(email)
+    if remote_client is not None:
+        try:
+            remote_inbound_ids = _coerce_int_list(remote_client.get('inboundIds'))
+        except XuiApiError:
+            remote_inbound_ids = []
+        if remote_inbound_ids and inbound_id not in remote_inbound_ids:
+            raise XuiApiError(f'3x-ui 已存在客户端 {email}，但不属于该入站，无法接管', 409)
+        plan.update(adopt=True, remote_client=remote_client)
+        return plan
 
     client_payload = _build_client_payload({
         'email': email,
-        'sub_id': client_data.get('sub_id') or _make_user_xui_sub_id(user, inbound_id),
+        'sub_id': client_data.get('sub_id') or _new_xui_sub_id(),
         'comment': comment,
         'flow': client_data.get('flow') or '',
         'limit_ip': client_data.get('limit_ip'),
-        'enable': bool(client_data.get('enable', True)) and user.enabled and _user_within_quota(user),
+        'enable': desired and allowed,
         **{key: client_data[key] for key in ('total_gb', 'expiry_time', 'expiry_days') if key in client_data}
     })
-    client_payload = _ensure_xui_client_credentials(client_payload, inbound)
+    plan['payload'] = _ensure_xui_client_credentials(client_payload, inbound)
+    return plan
+
+
+def _execute_user_xui_client_plan(plan, backend_id, created_remote_emails):
+    if plan['adopt']:
+        app.logger.warning('接管 3x-ui 中已存在的孤儿客户端 %s（后端 %s）', plan['email'], backend_id)
+        return
     _xui_request(
         'POST',
         '/panel/api/clients/add',
-        json_body={'client': client_payload, 'inboundIds': [inbound_id]},
+        json_body={'client': plan['payload'], 'inboundIds': [plan['inbound_id']]},
         config_id=backend_id
     )
-    if created_remote_emails is not None:
-        created_remote_emails.append(email)
+    created_remote_emails.append(plan['email'])
 
-    display_name = (client_data.get('display_name') or '').strip()
-    if not display_name:
-        display_name = f'{user.username}-{inbound.get("remark") or inbound_id}'
 
+def _mapping_from_plan(user, backend_id, plan):
+    inbound = plan['inbound']
+    inbound_id = plan['inbound_id']
     mapping = UserXuiClient(
         user_id=user.id,
         backend_id=backend_id,
         inbound_id=inbound_id,
         inbound_name=inbound.get('remark') or f'Inbound {inbound_id}',
         inbound_protocol=inbound.get('protocol') or '',
-        client_email=email,
-        sub_id=client_payload.get('subId') or '',
-        display_name=display_name,
-        comment=comment,
-        flow=client_payload.get('flow') or '',
-        limit_ip=int(client_payload.get('limitIp') or 0),
-        enabled=bool(client_payload.get('enable', True)),
-        desired_enabled=bool(client_data.get('enable', True)),
-        traffic_limit=client_payload['totalGB'],
-        expiry_time=client_payload['expiryTime'],
-        raw_client=_json_dump(client_payload),
+        client_email=plan['email'],
+        display_name=plan['display_name'],
+        comment=plan['comment'],
         last_sync_at=datetime.utcnow(),
-        raw_inbound=_json_dump(inbound.get('raw') or inbound)
+        last_seen_up=0,
+        last_seen_down=0,
     )
-    db.session.add(mapping)
-    return mapping, email
+    mapping.raw_inbound = _json_dump(_slim_inbound_for_cache(inbound.get('raw') or inbound, plan['email']))
+
+    if plan['adopt']:
+        remote = plan['remote_client']
+        traffic = remote.get('traffic') or {}
+        # 孤儿客户端已有的流量不重复计入账本：以当前计数为基线。
+        mapping.last_seen_up = max(_int_or_zero(traffic.get('up')), 0)
+        mapping.last_seen_down = max(_int_or_zero(traffic.get('down')), 0)
+        _cache_user_xui_mapping(mapping, client=remote, user=user)
+        mapping.comment = remote.get('comment') or plan['comment']
+        remote_enabled = bool(mapping.enabled)
+        mapping.desired_enabled = plan['desired'] if plan['desired'] != remote_enabled else None
+        return mapping
+
+    payload = plan['payload']
+    mapping.sub_id = payload.get('subId') or ''
+    mapping.flow = payload.get('flow') or ''
+    mapping.limit_ip = _int_or_zero(payload.get('limitIp'))
+    mapping.enabled = bool(payload.get('enable', True))
+    mapping.desired_enabled = plan['desired'] if plan['desired'] != mapping.enabled else None
+    mapping.traffic_limit = _int_or_zero(payload.get('totalGB'))
+    mapping.expiry_time = _int_or_zero(payload.get('expiryTime'))
+    mapping.raw_client = _json_dump(payload)
+    return mapping
+
+
+def _cleanup_remote_xui_objects(backend_id, emails, inbound_id=None):
+    """本地事务失败后的补偿：删除本次新建的远端客户端/入站（不删除被接管的孤儿客户端）。"""
+    for email in emails:
+        try:
+            _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
+        except Exception:
+            app.logger.warning('补偿删除 3x-ui 客户端失败: %s', email)
+    if inbound_id:
+        try:
+            _xui_request('POST', f'/panel/api/inbounds/del/{inbound_id}', config_id=backend_id)
+        except Exception:
+            app.logger.warning('补偿删除 3x-ui 入站失败: %s', inbound_id)
+
+
+def _sync_user_after_change(user_id):
+    """在本地事务提交后再做网络同步，同步失败不影响已完成的创建。"""
+    user = db.session.get(User, user_id)
+    if user is None:
+        return None
+    try:
+        _sync_user_xui_clients(user)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        app.logger.exception('创建后同步 3x-ui 客户端失败')
+        user = db.session.get(User, user_id)
+    return user
 
 
 def _update_custom_subscription_slug(entity, data):
@@ -1836,20 +2406,21 @@ def _build_shadowrocket_subscription_body(proxy_configs):
         if not isinstance(raw_proxy, dict):
             skipped_count += 1
             continue
+        if raw_proxy.get('__hidden'):
+            continue  # 仅作为链式依赖存在的隐藏节点，不单独导出
 
-        proxy = copy.deepcopy(raw_proxy)
+        is_chain = bool(raw_proxy.get('__chain_dependencies'))
+        proxy = _strip_internal_keys(raw_proxy)
         name = str(proxy.get('name') or '').strip()
         if not name:
             skipped_count += 1
             continue
         if name in seen_names:
+            skipped_count += 1
+            app.logger.warning('Shadowrocket 订阅中出现重名节点，已跳过: %s', name)
             continue
 
-        if (
-            str(proxy.get('type') or '').lower() == 'relay'
-            or proxy.get('dialer-proxy')
-            or proxy.get('__chain_dependencies')
-        ):
+        if str(proxy.get('type') or '').lower() == 'relay' or proxy.get('dialer-proxy') or is_chain:
             skipped_count += 1
             continue
 
@@ -1898,6 +2469,26 @@ def _log_subscription_timing(cache_type, name, cache_status, stats, started_at):
     )
 
 
+def _append_extra_proxies(proxies, extra_proxies):
+    """追加 3x-ui 等额外节点；与已有节点重名时自动加后缀，而不是被生成器静默丢弃。"""
+    used_names = {proxy.get('name') for proxy in proxies if isinstance(proxy, dict)}
+    for extra in extra_proxies or []:
+        if not isinstance(extra, dict):
+            continue
+        extra = copy.deepcopy(extra)
+        base_name = str(extra.get('name') or '').strip() or '未命名节点'
+        name = base_name
+        if name in used_names:
+            name = f'{base_name} ({extra.get("__alias_suffix") or "#" + str(len(used_names) + 1)})'
+            while name in used_names:
+                name += '-'
+            app.logger.info('订阅节点重名，已重命名: %s -> %s', base_name, name)
+        extra['name'] = name
+        used_names.add(name)
+        proxies.append(extra)
+    return proxies
+
+
 def _build_subscription_cache_entry(
     cache_type,
     entity_id,
@@ -1908,14 +2499,16 @@ def _build_subscription_cache_entry(
     template_content,
     subscription_userinfo=None,
     extra_proxies=None,
-    store=True
+    store=True,
+    build_version=None
 ):
     stats = {}
+    if build_version is None:
+        build_version = _current_subscription_cache_version()
 
     deps_start = time.perf_counter()
     proxies = _build_proxy_configs_with_chain_dependencies(nodes)
-    if extra_proxies:
-        proxies.extend(copy.deepcopy(extra_proxies))
+    _append_extra_proxies(proxies, extra_proxies)
     stats['deps_ms'] = (time.perf_counter() - deps_start) * 1000
 
     generate_start = time.perf_counter()
@@ -1943,10 +2536,10 @@ def _build_subscription_cache_entry(
     }
 
     if not store:
-        cache_entry['version'] = _subscription_cache_version
+        cache_entry['version'] = build_version
         return cache_entry
 
-    return _store_subscription_cache(cache_type, entity_id, cache_entry)
+    return _store_subscription_cache(cache_type, entity_id, cache_entry, build_version)
 
 
 @app.after_request
@@ -1972,39 +2565,67 @@ def _dedupe_preserve_order(items):
     return result
 
 
+CHAIN_LINK_ROLES = ('dialer', 'sources', 'relay')
+
+
+def _strip_internal_keys(config):
+    """去掉以 __ 开头的服务端内部字段（导入/提交的节点不能伪造 __chain_links 等）。"""
+    if not isinstance(config, dict):
+        return {}
+    return {key: value for key, value in config.items() if not str(key).startswith('__')}
+
+
 def _chain_references(config):
+    if not isinstance(config, dict):
+        return {'dialer': [], 'sources': [], 'relay': []}
     front = config.get('dialer-proxy')
-    sources = config.get('__chain_dependencies') or []
+    sources = config.get('__chain_dependencies')
     relay = config.get('proxies') if config.get('type') == 'relay' else []
     return {
         'dialer': [front] if isinstance(front, str) and front else [],
-        'sources': sources if isinstance(sources, list) else [],
-        'relay': relay if isinstance(relay, list) else [],
+        'sources': [item for item in sources if isinstance(item, str)] if isinstance(sources, list) else [],
+        'relay': [item for item in relay if isinstance(item, str)] if isinstance(relay, list) else [],
     }
+
+
+def _chain_links_of(config):
+    """读取并规范化 __chain_links：只接受 {role: [int|None, ...]}，其它格式一律忽略。"""
+    links = config.get('__chain_links') if isinstance(config, dict) else None
+    if not isinstance(links, dict):
+        return {}
+    result = {}
+    for role in CHAIN_LINK_ROLES:
+        ids = links.get(role)
+        if isinstance(ids, list):
+            result[role] = [
+                item if isinstance(item, int) and not isinstance(item, bool) else None
+                for item in ids
+            ]
+    return result
 
 
 def _bind_chain_links(config, names=None):
     refs = _chain_references(config)
-    if not any(refs.values()) or '__chain_links' in config:
+    if not any(refs.values()) or isinstance(config.get('__chain_links'), dict):
         return config
     if names is None:
-        names = _find_nodes_by_name(name for values in refs.values() for name in values if isinstance(name, str))
+        names = _find_nodes_by_name(name for values in refs.values() for name in values)
     config['__chain_links'] = {
-        role: [names[name].id if isinstance(name, str) and name in names else None for name in values]
+        role: [names[name].id if name in names else None for name in values]
         for role, values in refs.items() if values
     }
     return config
 
 
 def _persist_chain_links():
-    legacy = [(node, node.get_config()) for node in Node.query.all()]
+    legacy = [(node, _safe_json_loads(node.config, {})) for node in Node.query.all()]
     names = _find_nodes_by_name(
-        name for _, config in legacy if '__chain_links' not in config
+        name for _, config in legacy if not isinstance(config.get('__chain_links'), dict)
         for values in _chain_references(config).values()
-        for name in values if isinstance(name, str)
+        for name in values
     )
     for node, config in legacy:
-        if '__chain_links' not in config and any(_chain_references(config).values()):
+        if not isinstance(config.get('__chain_links'), dict) and any(_chain_references(config).values()):
             node.set_config(_bind_chain_links(config, names))
 
 
@@ -2013,7 +2634,7 @@ def _dependent_chain_exists(node_ids):
     return any(
         node.id not in node_ids and any(
             node_ids.intersection(ids)
-            for ids in node.get_config().get('__chain_links', {}).values()
+            for ids in _chain_links_of(_safe_json_loads(node.config, {})).values()
         )
         for node in Node.query
     )
@@ -2027,8 +2648,8 @@ def _sync_dialer_proxy_descendants(changed_node):
         for child in all_nodes:
             if child.id in ancestors:
                 continue
-            config = child.get_config()
-            links = config.get('__chain_links', {})
+            config = _safe_json_loads(child.config, {})
+            links = _chain_links_of(config)
             if not any(source.id in ids for ids in links.values()):
                 continue
 
@@ -2039,7 +2660,7 @@ def _sync_dialer_proxy_descendants(changed_node):
                 preserved = {key: updated[key] for key in
                              ('name', 'dialer-proxy', '__chain_dependencies', '__chain_links', 'udp', 'disable-udp')
                              if key in updated}
-                updated = source.get_config()
+                updated = _strip_internal_keys(source.get_config())
                 updated.update(preserved)
                 if 'udp' in preserved and 'disable-udp' not in preserved:
                     updated.pop('disable-udp', None)
@@ -2049,10 +2670,11 @@ def _sync_dialer_proxy_descendants(changed_node):
 
             if source.id in dialer:
                 updated['dialer-proxy'] = source.name
+            references = _chain_references(config)
             for role, field in (('sources', '__chain_dependencies'), ('relay', 'proxies')):
                 if role in links:
                     updated[field] = [source.name if ref == source.id else name
-                                      for ref, name in zip(links[role], config[field])]
+                                      for ref, name in zip(links[role], references[role])]
             if updated != config:
                 child.set_config(updated)
                 pending.append((child, ancestors | {child.id}))
@@ -2092,16 +2714,16 @@ def _find_nodes_by_name(names):
 def _build_proxy_configs_with_chain_dependencies(nodes):
     visible = _dedupe_nodes(nodes)
     visible_ids = {node.id for node in visible}
-    selected = {node.id: _bind_chain_links(node.get_config()) for node in visible}
+    selected = {node.id: _bind_chain_links(_safe_json_loads(node.config, {})) for node in visible}
     pending = list(selected.values())
     while pending:
         config = pending.pop()
-        ids = {ref for refs in config.get('__chain_links', {}).values() for ref in refs if ref}
+        ids = {ref for refs in _chain_links_of(config).values() for ref in refs if ref}
         missing = ids - selected.keys()
         if not missing:
             continue
         for node in Node.query.filter(Node.id.in_(missing)).order_by(Node.id):
-            linked_config = _bind_chain_links(node.get_config())
+            linked_config = _bind_chain_links(_safe_json_loads(node.config, {}))
             selected[node.id] = linked_config
             pending.append(linked_config)
 
@@ -2119,34 +2741,179 @@ def _build_proxy_configs_with_chain_dependencies(nodes):
 
     for node_id, config in selected.items():
         config['name'] = aliases[node_id]
-        links = config.get('__chain_links', {})
+        links = _chain_links_of(config)
         dialer = links.get('dialer')
         if dialer and dialer[0] in aliases:
             config['dialer-proxy'] = aliases[dialer[0]]
         if 'relay' in links:
             config['proxies'] = [aliases.get(ref, name)
-                                 for ref, name in zip(links['relay'], config['proxies'])]
+                                 for ref, name in zip(links['relay'], _chain_references(config)['relay'])]
         if node_id not in visible_ids:
             config['__hidden'] = True
     return list(selected.values())
 
 
+CSRF_HEADER = 'X-CSRF-Token'
+CSRF_FAILURE_MESSAGE = '页面已过期，请刷新后重试'
+CSRF_SAFE_METHODS = {'GET', 'HEAD', 'OPTIONS'}
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_FAILURE_WINDOW = 300
+LOGIN_IP_FAILURE_LIMIT = 20
+_login_failures = {}
+_login_failures_lock = threading.Lock()
+# 用户名不存在时也执行一次哈希校验，使失败路径耗时接近，避免据此枚举用户名。
+_DUMMY_PASSWORD_HASH = None
+
+
+def _dummy_password_hash():
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        from werkzeug.security import generate_password_hash
+        try:
+            _DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(16))
+        except (AttributeError, ValueError):  # 部分 Python 构建缺少 hashlib.scrypt
+            _DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(16), method='pbkdf2:sha256')
+    return _DUMMY_PASSWORD_HASH
+
+
+def csrf_token():
+    """当前会话的 CSRF Token（模板中通过 {{ csrf_token() }} 使用）。"""
+    token = session.get('csrf_token')
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session['csrf_token'] = token
+    return token
+
+
+app.jinja_env.globals['csrf_token'] = csrf_token
+
+
+def _admin_auth_version(admin):
+    """由密码哈希派生的会话版本：修改/重置密码后旧会话自动失效。"""
+    return hashlib.sha256((admin.password_hash or '').encode('utf-8')).hexdigest()[:16]
+
+
+def _current_admin():
+    admin_id = session.get('admin_id')
+    auth_ver = session.get('auth_ver')
+    if not admin_id or not auth_ver:
+        return None
+    admin = db.session.get(Admin, admin_id)
+    if admin is None or not hmac.compare_digest(_admin_auth_version(admin), str(auth_ver)):
+        return None
+    return admin
+
+
+def _unauthorized_response():
+    session.clear()
+    if request.path.startswith('/api/'):
+        return jsonify({'success': False, 'message': '请重新登录'}), 401
+    return redirect(url_for('login'))
+
+
 def login_required(f):
-    """登录验证装饰器"""
+    """登录验证装饰器：校验管理员仍存在且会话版本与当前密码一致。"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'admin_id' not in session:
-            if request.path.startswith('/api/'):
-                return jsonify({'success': False, 'message': '请重新登录'}), 401
-            return redirect(url_for('login'))
+        if _current_admin() is None:
+            return _unauthorized_response()
         return f(*args, **kwargs)
     return decorated_function
+
+
+def _allowed_origin_hosts():
+    """允许的来源主机：请求 Host；反向代理传入的 X-Forwarded-Host；以及
+    CLASHSHARE_ALLOWED_ORIGINS（逗号分隔，如 panel.example.com 或 https://panel.example.com:8443）。"""
+    hosts = {request.host.lower()}
+    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip().lower()
+    if forwarded_host:
+        hosts.add(forwarded_host)
+    for item in os.environ.get('CLASHSHARE_ALLOWED_ORIGINS', '').split(','):
+        item = item.strip().lower()
+        if item:
+            hosts.add(urlsplit(item).netloc if '://' in item else item)
+    return hosts
+
+
+def _same_origin(value):
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    return bool(parsed.netloc) and parsed.netloc.lower() in _allowed_origin_hosts()
+
+
+@app.before_request
+def _csrf_protect():
+    """所有会修改状态的管理请求（/api/*、/login、/logout）都要求同源且携带正确的 CSRF Token。"""
+    if request.method in CSRF_SAFE_METHODS:
+        return None
+    path = request.path
+    if not (path.startswith('/api/') or path in ('/login', '/logout')):
+        return None
+    if path.startswith('/api/') and 'admin_id' not in session:
+        return jsonify({'success': False, 'message': '请重新登录'}), 401
+
+    origin = request.headers.get('Origin')
+    if origin and origin != 'null' and not _same_origin(origin):
+        return jsonify({'success': False, 'message': CSRF_FAILURE_MESSAGE}), 403
+    if not origin:
+        referer = request.headers.get('Referer')
+        if referer and not _same_origin(referer):
+            return jsonify({'success': False, 'message': CSRF_FAILURE_MESSAGE}), 403
+
+    expected = session.get('csrf_token')
+    provided = request.headers.get(CSRF_HEADER, '')
+    if not expected or not provided or not hmac.compare_digest(str(expected), str(provided)):
+        return jsonify({'success': False, 'message': CSRF_FAILURE_MESSAGE}), 403
+    return None
+
+
+def _login_rate_keys(username):
+    ip = request.remote_addr or 'unknown'
+    return ('user', ip, (username or '').strip().lower()), ('ip', ip)
+
+
+def _prune_failures(entries, now):
+    while entries and now - entries[0] > LOGIN_FAILURE_WINDOW:
+        entries.popleft()
+
+
+def _login_rate_limited(username):
+    now = time.monotonic()
+    user_key, ip_key = _login_rate_keys(username)
+    with _login_failures_lock:
+        for key, limit in ((user_key, LOGIN_FAILURE_LIMIT), (ip_key, LOGIN_IP_FAILURE_LIMIT)):
+            entries = _login_failures.get(key)
+            if entries:
+                _prune_failures(entries, now)
+                if len(entries) >= limit:
+                    return True
+    return False
+
+
+def _record_login_failure(username):
+    now = time.monotonic()
+    with _login_failures_lock:
+        if len(_login_failures) > 10000:
+            for key in [k for k, v in _login_failures.items() if not v or now - v[-1] > LOGIN_FAILURE_WINDOW]:
+                _login_failures.pop(key, None)
+        for key in _login_rate_keys(username):
+            entries = _login_failures.setdefault(key, deque(maxlen=LOGIN_IP_FAILURE_LIMIT + 1))
+            _prune_failures(entries, now)
+            entries.append(now)
+
+
+def _clear_login_failures(username):
+    user_key, _ip_key = _login_rate_keys(username)
+    with _login_failures_lock:
+        _login_failures.pop(user_key, None)
 
 
 @app.route('/')
 def index():
     """首页 - 重定向到管理面板"""
-    if 'admin_id' in session:
+    if _current_admin() is not None:
         return redirect(url_for('dashboard'))
     return redirect(url_for('login'))
 
@@ -2155,37 +2922,52 @@ def index():
 def login():
     """管理员登录"""
     if request.method == 'GET':
+        csrf_token()
         return render_template('login.html')
-    
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'message': '请输入用户名和密码'}), 400
     username = data.get('username')
     password = data.get('password')
-    if not isinstance(username, str) or not isinstance(password, str):
+    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
         return jsonify({'success': False, 'message': '请输入用户名和密码'}), 400
-    remember = data.get('remember', False)
-    
+    if len(username) > 200 or len(password) > 1024:
+        return jsonify({'success': False, 'message': '用户名或密码错误'}), 401
+
+    if _login_rate_limited(username):
+        return jsonify({'success': False, 'message': '登录失败次数过多，请 5 分钟后再试'}), 429
+
+    remember = _parse_bool(data.get('remember'), False)
     admin = Admin.query.filter_by(username=username).first()
-    
-    if admin and admin.check_password(password):
+    if admin is not None:
+        password_ok = admin.check_password(password)
+    else:
+        from werkzeug.security import check_password_hash
+        check_password_hash(_dummy_password_hash(), password)
+        password_ok = False
+
+    if password_ok:
+        _clear_login_failures(username)
         session.clear()
         session['admin_id'] = admin.id
         session['username'] = admin.username
-        
-        if remember:
-            session.permanent = True
-        
-        return jsonify({'success': True})
-    
+        session['auth_ver'] = _admin_auth_version(admin)
+        session.permanent = bool(remember)
+        token = csrf_token()
+        return jsonify({'success': True, 'csrf_token': token})
+
+    _record_login_failure(username)
     return jsonify({'success': False, 'message': '用户名或密码错误'}), 401
 
 
-@app.route('/logout')
+@app.route('/logout', methods=['GET', 'POST'])
 def logout():
-    """登出"""
+    """登出（仅接受带 CSRF Token 的 POST；GET 不再登出，直接回到管理面板）。"""
+    if request.method == 'GET':
+        return redirect(url_for('dashboard'))
     session.clear()
-    return redirect(url_for('login'))
+    return jsonify({'success': True})
 
 
 @app.route('/dashboard')
@@ -2197,49 +2979,66 @@ def dashboard():
 
 # ============ 订阅管理 API ============
 
+def _serialize_subscription(subscription):
+    return {
+        'id': subscription.id,
+        'name': subscription.name,
+        'enabled': bool(subscription.enabled) if subscription.enabled is not None else True,
+        'subscription_token': subscription.subscription_token,
+        'custom_slug': subscription.custom_slug,
+        'custom_slug_enabled': bool(subscription.legacy_slug_enabled),
+        'template_id': subscription.template_id,
+        'user_names': [u.username for u in subscription.users],
+        'user_count': len(subscription.users),
+        'node_count': len(subscription.nodes),
+        'created_at': subscription.created_at.strftime('%Y-%m-%d %H:%M:%S') if subscription.created_at else None
+    }
+
+
+def _id_list(value, field_name):
+    if value in (None, ''):
+        return []
+    if not isinstance(value, list):
+        raise ApiError(f'{field_name} 必须是数组', 400)
+    try:
+        return _coerce_int_list(value)
+    except XuiApiError as error:
+        raise ApiError(error.message, 400)
+
+
 @app.route('/api/subscriptions', methods=['GET', 'POST'])
 @login_required
 def manage_subscriptions():
     """获取或添加订阅（节点分组）"""
     if request.method == 'GET':
-        subs = Subscription.query.all()
-        return jsonify([{
-            'id': s.id,
-            'name': s.name,
-            'subscription_token': s.subscription_token,
-            'custom_slug': s.custom_slug,
-            'custom_slug_enabled': bool(s.legacy_slug_enabled),
-            'user_names': [u.username for u in s.users],  # 多个用户
-            'user_count': len(s.users),
-            'node_count': len(s.nodes),
-            'created_at': s.created_at.strftime('%Y-%m-%d %H:%M:%S')
-        } for s in subs])
-    
-    # POST - 创建订阅分组
-    data = request.get_json()
+        subs = Subscription.query.options(
+            selectinload(Subscription.users), selectinload(Subscription.nodes)
+        ).order_by(Subscription.id).all()
+        return jsonify([_serialize_subscription(s) for s in subs])
+
+    data = _json_body()
     name = data.get('name')
-    user_ids = data.get('user_ids', [])  # 可选：指定多个用户
-    
-    if not name:
+    user_ids = _id_list(data.get('user_ids'), 'user_ids')
+
+    if not isinstance(name, str) or not name.strip():
         return jsonify({'success': False, 'message': '名称不能为空'}), 400
-    
+
     sub = Subscription(
-        name=name,
+        name=name.strip(),
+        enabled=_parse_bool(data.get('enabled'), True),
         subscription_token=secrets.token_urlsafe(32)
     )
-    
-    # 关联用户
     if user_ids:
-        users = User.query.filter(User.id.in_(user_ids)).all()
-        sub.users = users
-    
+        sub.users = User.query.filter(User.id.in_(user_ids)).all()
+
     db.session.add(sub)
     db.session.commit()
-    
+
     return jsonify({
-        'success': True, 
+        'success': True,
         'id': sub.id,
-        'token': sub.subscription_token
+        'token': sub.subscription_token,
+        'enabled': bool(sub.enabled)
     })
 
 
@@ -2247,45 +3046,42 @@ def manage_subscriptions():
 @login_required
 def update_subscription(sub_id):
     """更新或删除订阅分组"""
-    sub = Subscription.query.get_or_404(sub_id)
-    
+    sub = db.get_or_404(Subscription, sub_id)
+
     if request.method == 'DELETE':
         Node.query.filter_by(subscription_id=sub.id).update({'subscription_id': None})
         db.session.delete(sub)
         db.session.commit()
         return jsonify({'success': True})
-    
-    # PUT - 更新订阅
-    data = request.get_json()
+
+    data = _json_body()
     if 'name' in data:
-        sub.name = data['name']
+        if not isinstance(data['name'], str) or not data['name'].strip():
+            return jsonify({'success': False, 'message': '名称不能为空'}), 400
+        sub.name = data['name'].strip()
+    if 'enabled' in data:
+        sub.enabled = _parse_bool(data['enabled'], bool(sub.enabled))
     try:
         _update_custom_subscription_slug(sub, data)
     except ValueError as error:
         return jsonify({'success': False, 'message': str(error)}), 400
     if 'user_ids' in data:
-        # 更新关联的用户
-        user_ids = data['user_ids']
-        # 清除现有关联并添加新关联
-        if user_ids:
-            users = User.query.filter(User.id.in_(user_ids)).all()
-            sub.users = users
-        else:
-            sub.users = []
-    
+        user_ids = _id_list(data['user_ids'], 'user_ids')
+        sub.users = User.query.filter(User.id.in_(user_ids)).all() if user_ids else []
+
     db.session.commit()
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'subscription': _serialize_subscription(sub)})
 
 
 @app.route('/api/subscriptions/<int:sub_id>/regenerate-token', methods=['POST'])
 @login_required
 def regenerate_subscription_token(sub_id):
     """重新生成订阅令牌"""
-    sub = Subscription.query.get_or_404(sub_id)
+    sub = db.get_or_404(Subscription, sub_id)
     sub.subscription_token = secrets.token_urlsafe(32)
     sub.legacy_slug_enabled = False
     db.session.commit()
-    
+
     return jsonify({'success': True, 'token': sub.subscription_token})
 
 
@@ -2293,112 +3089,233 @@ def regenerate_subscription_token(sub_id):
 @login_required
 def manage_subscription_nodes(sub_id):
     """获取或设置订阅分组的节点"""
-    sub = Subscription.query.get_or_404(sub_id)
-    
+    sub = db.get_or_404(Subscription, sub_id)
+
     if request.method == 'GET':
         return jsonify([{
             'id': n.id,
             'name': n.name,
             'protocol': n.protocol
         } for n in sub.nodes])
-    
-    # POST - 设置订阅分组的节点（多对多关系）
-    data = request.get_json()
-    node_ids = data.get('node_ids', [])
-    
-    # 获取所有要关联的节点
-    if node_ids:
-        nodes = Node.query.filter(Node.id.in_(node_ids)).all()
-        sub.nodes = nodes
-    else:
-        # 如果node_ids为空，清空该订阅的所有节点
-        sub.nodes = []
-    
+
+    data = _json_body()
+    node_ids = _id_list(data.get('node_ids'), 'node_ids')
+    sub.nodes = Node.query.filter(Node.id.in_(node_ids)).all() if node_ids else []
     db.session.commit()
-    
-    return jsonify({'success': True, 'count': len(node_ids)})
+
+    return jsonify({'success': True, 'count': len(sub.nodes)})
 
 
 # ============ 节点管理 API ============
 
 def _parse_node_config_input(node_url):
-    if not node_url:
+    if not isinstance(node_url, str) or not node_url.strip():
         raise XuiApiError('节点配置不能为空', 400)
 
     node_url = node_url.strip()
     proxy = None
 
     if ('type:' in node_url or node_url.startswith('{') or node_url.startswith('- {')):
+        yaml_content = node_url
+        if yaml_content.startswith('{') and not yaml_content.startswith('- {'):
+            yaml_content = '- ' + yaml_content
         try:
-            yaml_content = node_url
-            if yaml_content.startswith('{') and not yaml_content.startswith('- {'):
-                yaml_content = '- ' + yaml_content
-
             parsed = yaml.safe_load(yaml_content)
-            if isinstance(parsed, list) and parsed:
-                proxy = parsed[0]
-            elif isinstance(parsed, dict):
-                proxy = parsed
-            if not proxy or not isinstance(proxy, dict):
-                raise XuiApiError('YAML 格式不正确', 400)
-        except XuiApiError:
-            raise
-        except Exception as e:
+        except yaml.YAMLError as e:
             raise XuiApiError(f'YAML 解析失败: {e}', 400)
+        if isinstance(parsed, list) and parsed:
+            proxy = parsed[0]
+        elif isinstance(parsed, dict):
+            proxy = parsed
+        if not proxy or not isinstance(proxy, dict):
+            raise XuiApiError('YAML 格式不正确', 400)
     else:
         proxy = ProxyParser.parse_proxy(node_url)
         if not proxy:
             raise XuiApiError('无法解析节点链接。请使用标准分享链接或 YAML 配置格式。', 400)
 
+    return _validate_node_config(proxy)
+
+
+def _validate_node_config(proxy, required=('name', 'type')):
     if not proxy or not isinstance(proxy, dict):
         raise XuiApiError('节点配置无效', 400)
-    if 'name' not in proxy or 'type' not in proxy:
-        raise XuiApiError('节点配置缺少必要字段（name 或 type）', 400)
-
+    proxy = _strip_internal_keys(proxy)
+    for field in required:
+        if field not in proxy:
+            raise XuiApiError(f'节点配置缺少必要字段（{field}）', 400)
+    if not isinstance(proxy.get('name'), str) or not proxy['name'].strip():
+        raise XuiApiError('节点名称必须是非空字符串', 400)
+    if not isinstance(proxy.get('type'), str) or not proxy['type'].strip():
+        raise XuiApiError('节点类型必须是非空字符串', 400)
+    proxy['name'] = proxy['name'].strip()
     return proxy
 
 
-def _create_node_from_proxy(proxy, custom_name=None, subscription_id=None):
-    proxy = copy.deepcopy(proxy)
-    node_name = custom_name or proxy['name']
-    original_name = proxy['name']
+def _next_node_order():
+    return (db.session.query(db.func.max(Node.order)).scalar() or 0) + 1
 
-    if custom_name:
-        proxy['name'] = custom_name
 
-    max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
+def _resolve_subscription(subscription_id):
+    """可选的订阅分组参数：空值返回 None，指定了但不存在时返回 400。"""
+    if subscription_id in (None, '', 0, '0'):
+        return None
+    subscription = db.session.get(Subscription, _int_or_zero(subscription_id))
+    if subscription is None:
+        raise ApiError('订阅分组不存在', 400)
+    return subscription
+
+
+def _create_node_from_proxy(proxy, custom_name=None, subscription=None, order=None,
+                            keep_internal=False, bind_chain=True, chain_names=None):
+    """统一的节点创建入口（单个添加、批量导入、手动创建、链式节点、用户弹窗创建共用）。
+
+    keep_internal=False 时会去掉配置中所有以 __ 开头的内部字段，只有服务端自己计算的链式
+    依赖（batch-dialer-proxy）才保留。
+    """
+    config = copy.deepcopy(proxy) if keep_internal else _strip_internal_keys(copy.deepcopy(proxy))
+    original_name = config['name']
+    node_name = (custom_name.strip() if isinstance(custom_name, str) and custom_name.strip() else None) or original_name
+    config['name'] = node_name
+
     node = Node(
         name=node_name,
         original_name=original_name,
-        protocol=proxy['type'],
+        protocol=str(config['type']),
         subscription_id=None,
-        order=max_order + 1
+        order=_next_node_order() if order is None else order
     )
-    node.set_config(_bind_chain_links(proxy))
+    node.set_config(_bind_chain_links(config, chain_names) if bind_chain else config)
     db.session.add(node)
-
-    if subscription_id:
-        subscription = Subscription.query.get(subscription_id)
-        if subscription:
-            node.subscriptions.append(subscription)
-
+    if subscription is not None:
+        node.subscriptions.append(subscription)
     return node
 
 
-def _recalculate_user_traffic_used(user):
-    db.session.flush()
-    legacy_used = int(
-        db.session.query(db.func.coalesce(db.func.sum(UserNode.traffic_used), 0))
-        .filter(UserNode.user_id == user.id)
-        .scalar() or 0
-    )
-    xui_used = int(
-        db.session.query(db.func.coalesce(db.func.sum(UserXuiClient.traffic_used), 0))
-        .filter(UserXuiClient.user_id == user.id)
-        .scalar() or 0
-    )
-    user.traffic_used = legacy_used + xui_used
-    return user.traffic_used
+def _sanitize_imported_proxies(proxies):
+    """来自外部订阅的节点：去掉内部字段；dialer-proxy / relay 只允许引用同一批导入的节点。"""
+    candidates = []
+    for proxy in proxies or []:
+        try:
+            candidates.append(_validate_node_config(proxy))
+        except XuiApiError:
+            continue
+    names = {proxy['name'] for proxy in candidates}
+    result = []
+    for proxy in candidates:
+        dialer = proxy.get('dialer-proxy')
+        if dialer is not None and (not isinstance(dialer, str) or dialer not in names or dialer == proxy['name']):
+            app.logger.warning('导入节点 %s 的 dialer-proxy 指向订阅外节点，已移除', proxy['name'])
+            proxy.pop('dialer-proxy', None)
+        if str(proxy.get('type')).lower() == 'relay':
+            members = proxy.get('proxies')
+            if (not isinstance(members, list) or len(members) < 2
+                    or any(not isinstance(member, str) or member not in names or member == proxy['name']
+                           for member in members)):
+                app.logger.warning('导入的 relay 节点 %s 引用了订阅外节点，已跳过', proxy['name'])
+                continue
+        result.append(proxy)
+    return result
+
+
+SUBSCRIPTION_FETCH_TIMEOUT = 10
+SUBSCRIPTION_FETCH_DEADLINE = 30
+SUBSCRIPTION_FETCH_MAX_BYTES = 5 * 1024 * 1024
+SUBSCRIPTION_FETCH_MAX_REDIRECTS = 3
+
+
+def _assert_public_destination(url):
+    """只允许访问公网 http/https 地址，拒绝内网/回环/链路本地/云元数据等地址（防 SSRF）。"""
+    parts = urlsplit(url)
+    if parts.scheme not in ('http', 'https'):
+        raise ApiError('订阅链接只支持 http/https', 400)
+    host = parts.hostname
+    if not host:
+        raise ApiError('订阅链接缺少主机名', 400)
+    try:
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+    except ValueError:
+        raise ApiError('订阅链接端口不正确', 400)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
+        raise ApiError('无法解析订阅链接的域名', 400)
+    if not infos:
+        raise ApiError('无法解析订阅链接的域名', 400)
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(str(info[4][0]).split('%')[0])
+        except ValueError:
+            raise ApiError('订阅链接解析到无效地址', 400)
+        if address.version == 6 and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if (not address.is_global or address.is_private or address.is_loopback or address.is_link_local
+                or address.is_multicast or address.is_reserved or address.is_unspecified):
+            raise ApiError('订阅链接指向内网、本机或保留地址，已拒绝', 400)
+
+
+def _fetch_subscription_content(url):
+    """安全地拉取外部订阅：手动跟随最多 3 次重定向（每跳都校验地址），10 秒超时，5 MB 上限。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ApiError('订阅链接不能为空', 400)
+    current = url.strip()
+    started = time.monotonic()
+    for _ in range(SUBSCRIPTION_FETCH_MAX_REDIRECTS + 1):
+        _assert_public_destination(current)
+        try:
+            response = req.get(
+                current,
+                timeout=SUBSCRIPTION_FETCH_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+                headers={'User-Agent': 'ClashShare/1.0', 'Accept': '*/*'}
+            )
+        except req.RequestException as error:
+            app.logger.warning('拉取订阅失败: %r', error)
+            raise ApiError('获取订阅失败：无法连接订阅地址', 502)
+        try:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get('Location')
+                if not location:
+                    raise ApiError('订阅地址返回了无效的重定向', 502)
+                current = urljoin(current, location)
+                continue
+            if response.status_code >= 400:
+                raise ApiError(f'获取订阅失败：HTTP {response.status_code}', 502)
+            chunks = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > SUBSCRIPTION_FETCH_MAX_BYTES:
+                    raise ApiError('订阅内容超过 5 MB 上限', 400)
+                if time.monotonic() - started > SUBSCRIPTION_FETCH_DEADLINE:
+                    raise ApiError('获取订阅超时', 502)
+                chunks.append(chunk)
+            body = b''.join(chunks)
+            try:
+                return body.decode(response.encoding or 'utf-8', errors='replace')
+            except LookupError:
+                return body.decode('utf-8', errors='replace')
+        except req.RequestException as error:
+            app.logger.warning('读取订阅内容失败: %r', error)
+            raise ApiError('获取订阅失败：读取内容出错', 502)
+        finally:
+            response.close()
+    raise ApiError('订阅链接重定向次数过多', 400)
+
+
+
+
+def _node_chain_summary(config):
+    """节点列表中的链式信息（与详情接口 config 中的 proxies / dialer-proxy 同形，不含凭据）。"""
+    relay = config.get('proxies') if config.get('type') == 'relay' else None
+    dialer = config.get('dialer-proxy')
+    return {
+        'proxies': [item for item in relay if isinstance(item, str)] if isinstance(relay, list) else None,
+        'dialer-proxy': dialer if isinstance(dialer, str) and dialer else None,
+    }
 
 
 @app.route('/api/nodes', methods=['GET', 'POST'])
@@ -2406,119 +3323,45 @@ def _recalculate_user_traffic_used(user):
 def manage_nodes():
     """获取或添加节点"""
     if request.method == 'GET':
-        # 按排序字段排序
-        nodes = Node.query.order_by(Node.order.asc(), Node.id.asc()).all()
+        nodes = Node.query.options(
+            selectinload(Node.subscriptions).selectinload(Subscription.users),
+            selectinload(Node.user_assignments).selectinload(UserNode.user),
+        ).order_by(Node.order.asc(), Node.id.asc()).all()
         result = []
         for n in nodes:
-            config = n.get_config()
-            dialer_proxy = config.get('dialer-proxy') if config else None
-            subscription_user_names = [u.username for s in n.subscriptions for u in s.users] if n.subscriptions else []
+            config = _safe_json_loads(n.config, {})
+            chain = _node_chain_summary(config)
+            subscription_user_names = [u.username for s in n.subscriptions for u in s.users]
             direct_user_names = [assignment.user.username for assignment in n.user_assignments if assignment.user]
             result.append({
                 'id': n.id,
                 'name': n.name,
                 'original_name': n.original_name,
                 'protocol': n.protocol,
-                'subscription_id': n.subscription_id,  # 保留用于兼容性
+                'subscription_id': n.subscriptions[0].id if n.subscriptions else None,  # 兼容旧前端
                 'subscription_name': ', '.join([s.name for s in n.subscriptions]) if n.subscriptions else '手动添加',
-                'subscription_names': [s.name for s in n.subscriptions],  # 新增：所有订阅名称列表
-                'subscription_ids': [s.id for s in n.subscriptions],  # 新增：所有订阅ID列表
+                'subscription_names': [s.name for s in n.subscriptions],
+                'subscription_ids': [s.id for s in n.subscriptions],
                 'user_names': sorted(set(subscription_user_names + direct_user_names)),
-                'order': n.order if hasattr(n, 'order') else 0,
-                'dialer_proxy': dialer_proxy,  # 新增：dialer-proxy 前置节点名称
-                'created_at': n.created_at.strftime('%Y-%m-%d %H:%M:%S')
+                'order': n.order or 0,
+                'dialer_proxy': chain['dialer-proxy'],
+                'chain': chain,
+                'created_at': n.created_at.strftime('%Y-%m-%d %H:%M:%S') if n.created_at else None
             })
         return jsonify(result)
-    
-    # POST - 添加单个节点
-    data = request.get_json()
-    node_url = data.get('url')
+
+    data = _json_body()
     custom_name = data.get('name')
-    subscription_id = data.get('subscription_id')  # 可选：指定订阅分组
-    
-    if not node_url:
-        return jsonify({'success': False, 'message': '节点配置不能为空'}), 400
-    
-    node_url = node_url.strip()
-    
-    # 检测是 YAML 配置还是节点链接
-    proxy = None
-    
-    # 情况1: 检测是否为 YAML 格式（包含 "type:" 关键字或以 "{" 开头）
-    if ('type:' in node_url or node_url.startswith('{') or node_url.startswith('- {')):
-        print("检测到 YAML 格式配置")
-        try:
-            import yaml
-            
-            # 预处理 YAML 内容
-            yaml_content = node_url
-            
-            # 如果是单行字典格式，需要包装成数组
-            if yaml_content.startswith('{') and not yaml_content.startswith('- {'):
-                yaml_content = '- ' + yaml_content
-            elif yaml_content.startswith('- {'):
-                pass  # 已经是正确格式
-            
-            # 尝试解析
-            parsed = yaml.safe_load(yaml_content)
-            
-            if isinstance(parsed, list) and len(parsed) > 0:
-                proxy = parsed[0]  # 取第一个节点
-            elif isinstance(parsed, dict):
-                proxy = parsed
-            
-            if proxy and isinstance(proxy, dict):
-                print(f"成功解析 YAML 节点: {proxy.get('name')}")
-            else:
-                return jsonify({'success': False, 'message': 'YAML 格式不正确'}), 400
-                
-        except Exception as e:
-            print(f"YAML 解析失败: {e}")
-            return jsonify({'success': False, 'message': f'YAML 解析失败: {str(e)}'}), 400
-    else:
-        # 情况2: 传统节点分享链接（ss://, vmess://, trojan:// 等）
-        print("检测到节点分享链接")
-        proxy = ProxyParser.parse_proxy(node_url)
-        if not proxy:
-            return jsonify({'success': False, 'message': '无法解析节点链接。请使用标准分享链接或 YAML 配置格式。'}), 400
-    
-    # 验证节点配置
-    if not proxy or not isinstance(proxy, dict):
-        return jsonify({'success': False, 'message': '节点配置无效'}), 400
-    
-    if 'name' not in proxy or 'type' not in proxy:
-        return jsonify({'success': False, 'message': '节点配置缺少必要字段（name 或 type）'}), 400
-    
-    # 确定节点名称（自定义名称优先，仅对节点链接生效）
-    node_name = custom_name or proxy['name']
-    original_name = proxy['name']
-    
-    # 如果使用了自定义名称，更新配置中的名称
-    if custom_name:
-        proxy['name'] = custom_name
-    
-    # 获取当前最大排序值，新节点排在最后，从1开始
-    max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-    
-    node = Node(
-        name=node_name,
-        original_name=original_name,
-        protocol=proxy['type'],
-        subscription_id=None,
-        order=max_order + 1
-    )
-    node.set_config(_bind_chain_links(proxy))
-    
-    db.session.add(node)
-    
-    # 如果指定了订阅分组，添加到多对多关系
-    if subscription_id:
-        subscription = Subscription.query.get(subscription_id)
-        if subscription:
-            node.subscriptions.append(subscription)
-    
-    db.session.commit()
-    
+    if custom_name is not None and not isinstance(custom_name, str):
+        return jsonify({'success': False, 'message': '节点名称必须是字符串'}), 400
+    try:
+        subscription = _resolve_subscription(data.get('subscription_id'))
+        proxy = _parse_node_config_input(data.get('url'))
+        node = _create_node_from_proxy(proxy, custom_name, subscription)
+        db.session.commit()
+    except XuiApiError as e:
+        db.session.rollback()
+        return jsonify({'success': False, 'message': e.message}), e.status_code
     return jsonify({'success': True, 'id': node.id})
 
 
@@ -2526,98 +3369,80 @@ def manage_nodes():
 @login_required
 def batch_import_nodes():
     """批量导入节点（从机场订阅URL）"""
-    data = request.get_json()
-    url = data.get('url')
-    subscription_id = data.get('subscription_id')  # 可选：归属到某个订阅分组
-    
-    if not url:
-        return jsonify({'success': False, 'message': '订阅链接不能为空'}), 400
-    
+    data = _json_body()
+    subscription = _resolve_subscription(data.get('subscription_id'))
+    db.session.rollback()  # 拉取外部订阅期间不持有数据库事务
+
+    content = _fetch_subscription_content(data.get('url'))
+    proxies = _sanitize_imported_proxies(ProxyParser.parse_subscription(content))
+    if not proxies:
+        return jsonify({'success': False, 'message': '未能解析到任何节点'}), 400
+
     try:
-        # 获取订阅内容
-        response = req.get(url, timeout=30)
-        response.raise_for_status()
-        content = response.text
-        
-        # 解析节点
-        proxies = ProxyParser.parse_subscription(content)
-        
-        if not proxies:
-            return jsonify({'success': False, 'message': '未能解析到任何节点'}), 400
-        
-        # 获取当前最大排序值，从1开始
-        max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-        
-        # 如果指定了订阅分组，先获取订阅对象
-        subscription = None
-        if subscription_id:
-            subscription = Subscription.query.get(subscription_id)
-        
-        # 添加节点
-        added_count = 0
-        for proxy in proxies:
-            node = Node(
-                name=proxy['name'],
-                original_name=proxy['name'],
-                protocol=proxy['type'],
-                subscription_id=None,
-                order=max_order + added_count + 1
-            )
-            node.set_config(proxy)
-            db.session.add(node)
-            
-            # 添加到多对多关系
-            if subscription:
-                node.subscriptions.append(subscription)
-            
-            added_count += 1
-        
-        _persist_chain_links()
+        subscription = _resolve_subscription(data.get('subscription_id'))
+        base_order = _next_node_order()
+        nodes = [
+            _create_node_from_proxy(proxy, subscription=subscription, order=base_order + index, bind_chain=False)
+            for index, proxy in enumerate(proxies)
+        ]
+        db.session.flush()
+        batch_names = {}
+        for node in nodes:
+            batch_names.setdefault(node.name, node)
+        for node in nodes:
+            config = node.get_config()
+            if any(_chain_references(config).values()):
+                node.set_config(_bind_chain_links(config, batch_names))
         db.session.commit()
-        
-        return jsonify({
-            'success': True,
-            'count': added_count
-        })
-    
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+    except Exception:
+        db.session.rollback()
+        return _internal_error_response('导入节点失败，请查看服务日志', 'batch import nodes failed')
+
+    return jsonify({'success': True, 'count': len(nodes)})
 
 
 @app.route('/api/nodes/<int:node_id>', methods=['PUT', 'DELETE'])
 @login_required
 def update_node(node_id):
     """更新或删除节点"""
-    node = Node.query.get_or_404(node_id)
-    
+    node = db.get_or_404(Node, node_id)
+
     if request.method == 'DELETE':
         if _dependent_chain_exists({node.id}):
             return jsonify({'success': False, 'message': '该节点仍被链式节点引用'}), 409
         db.session.delete(node)
         db.session.commit()
         return jsonify({'success': True})
-    
-    # PUT - 更新节点（重命名、更改订阅分组或排序）
-    data = request.get_json()
+
+    data = _json_body()
     previous_name = node.name
     node_changed = False
     if 'name' in data:
+        new_name = data['name']
+        if not isinstance(new_name, str) or not new_name.strip():
+            return jsonify({'success': False, 'message': '节点名称不能为空'}), 400
         _persist_chain_links()
-        node.name = data['name']
-        # 同时更新配置中的名称
+        node.name = new_name.strip()
         config = node.get_config()
-        config['name'] = data['name']
+        config['name'] = node.name
         node.set_config(_bind_chain_links(config))
         node_changed = previous_name != node.name
-    if 'subscription_id' in data:
-        subscription_id = data['subscription_id']
-        subscription = db.session.get(Subscription, subscription_id) if subscription_id else None
-        if subscription_id and subscription is None:
+    if 'subscription_ids' in data:
+        subscription_ids = _id_list(data['subscription_ids'], 'subscription_ids')
+        subscriptions = Subscription.query.filter(Subscription.id.in_(subscription_ids)).all() if subscription_ids else []
+        if len(subscriptions) != len(subscription_ids):
             return jsonify({'success': False, 'message': '订阅分组不存在'}), 400
-        node.subscription_id = subscription.id if subscription else None
+        node.subscriptions = subscriptions
+    elif 'subscription_id' in data:
+        # 旧字段：设置节点所属的单个订阅分组（写入真实的多对多关系，而非废弃列）。
+        subscription = _resolve_subscription(data['subscription_id'])
+        node.subscriptions = [subscription] if subscription else []
     if 'order' in data:
-        node.order = data['order']
-    
+        try:
+            node.order = int(data['order'])
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': '排序必须是整数'}), 400
+
     if node_changed:
         _sync_dialer_proxy_descendants(node)
 
@@ -2658,50 +3483,47 @@ def reorder_nodes():
 @login_required
 def batch_delete_nodes():
     """批量删除节点"""
-    data = request.get_json()
-    node_ids = data.get('node_ids', [])
-    
+    data = _json_body()
+    node_ids = set(_id_list(data.get('node_ids'), 'node_ids'))
+
     if not node_ids:
         return jsonify({'success': False, 'message': '未选择任何节点'}), 400
-    
+
     try:
-        node_ids = {int(node_id) for node_id in node_ids}
         if _dependent_chain_exists(node_ids):
             return jsonify({'success': False, 'message': '所选节点仍被其他链式节点引用'}), 409
         deleted_count = 0
-        for node_id in node_ids:
-            node = Node.query.get(node_id)
-            if node:
-                db.session.delete(node)
-                deleted_count += 1
-        
+        for node in Node.query.filter(Node.id.in_(node_ids)).all():
+            db.session.delete(node)
+            deleted_count += 1
+
         db.session.commit()
-        
+
         return jsonify({
             'success': True,
             'count': deleted_count,
             'message': f'成功删除 {deleted_count} 个节点'
         })
-    
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        return _internal_error_response('批量删除节点失败，请查看服务日志', 'batch delete nodes failed')
 
 
 @app.route('/api/nodes/<int:node_id>/detail', methods=['GET'])
 @login_required
 def get_node_detail(node_id):
     """获取节点详细信息"""
-    node = Node.query.get_or_404(node_id)
-    
+    node = db.get_or_404(Node, node_id)
+
     return jsonify({
         'id': node.id,
         'name': node.name,
         'original_name': node.original_name,
         'protocol': node.protocol,
-        'config': node.get_config(),
-        'subscription_id': node.subscription_id,
-        'created_at': node.created_at.strftime('%Y-%m-%d %H:%M:%S')
+        'config': _safe_json_loads(node.config, {}),
+        'subscription_id': node.subscriptions[0].id if node.subscriptions else None,
+        'subscription_ids': [s.id for s in node.subscriptions],
+        'created_at': node.created_at.strftime('%Y-%m-%d %H:%M:%S') if node.created_at else None
     })
 
 
@@ -2709,13 +3531,13 @@ def get_node_detail(node_id):
 @login_required
 def export_node(node_id):
     """导出单个节点为可直接导入客户端的分享链接。"""
-    node = Node.query.get_or_404(node_id)
-    config = node.get_config()
+    node = db.get_or_404(Node, node_id)
+    config = _strip_internal_keys(_safe_json_loads(node.config, {}))
     config['name'] = node.name
 
     try:
         share_url = ProxyParser.to_share_url(config)
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         return jsonify({'success': False, 'message': str(e)}), 400
 
     return jsonify({
@@ -2730,31 +3552,32 @@ def export_node(node_id):
 @login_required
 def update_node_config(node_id):
     """更新节点完整配置"""
-    node = Node.query.get_or_404(node_id)
-    
-    data = request.get_json()
-    new_config = data.get('config')
-    
-    if not new_config:
+    node = db.get_or_404(Node, node_id)
+
+    data = _json_body()
+    submitted = data.get('config')
+    if not submitted or not isinstance(submitted, dict):
         return jsonify({'success': False, 'message': '配置不能为空'}), 400
-    
-    # 验证配置中必须包含基本字段
-    if 'name' not in new_config or 'type' not in new_config:
-        return jsonify({'success': False, 'message': '配置缺少必要字段'}), 400
-    
-    # 更新节点信息
+
+    try:
+        new_config = _validate_node_config(submitted)
+    except XuiApiError as e:
+        return jsonify({'success': False, 'message': e.message}), 400
+
     _persist_chain_links()
     old_config = node.get_config()
-    new_config.pop('__chain_links', None)
-    if _chain_references(new_config) == _chain_references(old_config) and '__chain_links' in old_config:
+    # 只有服务端生成的链式依赖可以保留：提交内容与原值一致时沿用原值，其它 __ 字段一律丢弃。
+    if '__chain_dependencies' in old_config and submitted.get('__chain_dependencies') == old_config['__chain_dependencies']:
+        new_config['__chain_dependencies'] = old_config['__chain_dependencies']
+    if _chain_references(new_config) == _chain_references(old_config) and isinstance(old_config.get('__chain_links'), dict):
         new_config['__chain_links'] = old_config['__chain_links']
     node.name = new_config['name']
     node.protocol = new_config['type']
     node.set_config(_bind_chain_links(new_config))
     _sync_dialer_proxy_descendants(node)
-    
+
     db.session.commit()
-    
+
     return jsonify({'success': True})
 
 
@@ -2762,20 +3585,16 @@ def update_node_config(node_id):
 @login_required
 def manual_create_node():
     """手动创建节点（不通过URL解析）"""
-    data = request.get_json()
+    data = _json_body()
     config = data.get('config')
-    subscription_id = data.get('subscription_id')
-    
-    if not config:
+    if not config or not isinstance(config, dict):
         return jsonify({'success': False, 'message': '配置不能为空'}), 400
-    
-    # 验证必要字段
-    required_fields = ['name', 'type', 'server', 'port']
-    for field in required_fields:
-        if field not in config:
-            return jsonify({'success': False, 'message': f'缺少必要字段: {field}'}), 400
-    
-    # 根据不同协议验证额外的必要字段
+
+    try:
+        config = _validate_node_config(config, required=('name', 'type', 'server', 'port'))
+    except XuiApiError as e:
+        return jsonify({'success': False, 'message': e.message}), 400
+
     protocol = config['type']
     protocol_required = {
         'ss': ['cipher', 'password'],
@@ -2785,85 +3604,47 @@ def manual_create_node():
         'trojan': ['password'],
         'hysteria2': ['password'],
         'anytls': ['password'],
-        'socks5': [],  # 用户名密码可选
-        'http': []  # 用户名密码可选
+        'socks5': [],
+        'http': []
     }
-    
-    if protocol in protocol_required:
-        for field in protocol_required[protocol]:
-            if field not in config or not config[field]:
-                return jsonify({'success': False, 'message': f'{protocol.upper()} 协议缺少必要字段: {field}'}), 400
-    
-    # 获取当前最大排序值，从1开始
-    max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-    
-    # 创建节点
-    node = Node(
-        name=config['name'],
-        original_name=config['name'],
-        protocol=protocol,
-        subscription_id=None,
-        order=max_order + 1
-    )
-    node.set_config(_bind_chain_links(config))
-    
-    db.session.add(node)
-    
-    # 如果指定了订阅分组，添加到多对多关系
-    if subscription_id:
-        subscription = Subscription.query.get(subscription_id)
-        if subscription:
-            node.subscriptions.append(subscription)
-    
+    for field in protocol_required.get(protocol, []):
+        if field not in config or not config[field]:
+            return jsonify({'success': False, 'message': f'{protocol.upper()} 协议缺少必要字段: {field}'}), 400
+
+    subscription = _resolve_subscription(data.get('subscription_id'))
+    node = _create_node_from_proxy(config, subscription=subscription)
     db.session.commit()
-    
+
     return jsonify({'success': True, 'id': node.id})
+
+
+def _validate_relay_config(config):
+    config = _validate_node_config(config, required=('name', 'type', 'proxies'))
+    if config['type'] != 'relay':
+        raise XuiApiError('节点类型必须为 relay', 400)
+    members = config.get('proxies')
+    if not isinstance(members, list) or len(members) < 2 or not all(isinstance(m, str) and m for m in members):
+        raise XuiApiError('至少需要2个代理节点', 400)
+    return config
 
 
 @app.route('/api/nodes/relay', methods=['POST'])
 @login_required
 def create_relay_node():
     """创建链式代理节点（relay类型）"""
-    data = request.get_json()
+    data = _json_body()
     config = data.get('config')
-    subscription_id = data.get('subscription_id')
-    
-    if not config:
+    if not config or not isinstance(config, dict):
         return jsonify({'success': False, 'message': '配置不能为空'}), 400
-    
-    # 验证必要字段
-    if 'name' not in config or 'type' not in config or 'proxies' not in config:
-        return jsonify({'success': False, 'message': '缺少必要字段: name, type, proxies'}), 400
-    
-    if config['type'] != 'relay':
-        return jsonify({'success': False, 'message': '节点类型必须为 relay'}), 400
-    
-    if not isinstance(config['proxies'], list) or len(config['proxies']) < 2:
-        return jsonify({'success': False, 'message': '至少需要2个代理节点'}), 400
-    
-    # 获取当前最大排序值，从1开始
-    max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-    
-    # 创建relay节点
-    node = Node(
-        name=config['name'],
-        original_name=config['name'],
-        protocol='relay',
-        subscription_id=None,
-        order=max_order + 1
-    )
-    node.set_config(_bind_chain_links(config))
-    
-    db.session.add(node)
-    
-    # 如果指定了订阅分组，添加到多对多关系
-    if subscription_id:
-        subscription = Subscription.query.get(subscription_id)
-        if subscription:
-            node.subscriptions.append(subscription)
-    
+    try:
+        config = _validate_relay_config(config)
+    except XuiApiError as e:
+        return jsonify({'success': False, 'message': e.message}), 400
+
+    subscription = _resolve_subscription(data.get('subscription_id'))
+    node = _create_node_from_proxy(config, subscription=subscription)
     db.session.commit()
-    
+
     return jsonify({'success': True, 'id': node.id})
 
 
@@ -2871,102 +3652,63 @@ def create_relay_node():
 @login_required
 def batch_create_relay_nodes():
     """批量创建链式代理节点"""
-    data = request.get_json()
+    data = _json_body()
     configs = data.get('configs', [])
-    subscription_id = data.get('subscription_id')
-    
     if not configs:
         return jsonify({'success': False, 'message': '配置列表不能为空'}), 400
-    
     if not isinstance(configs, list):
         return jsonify({'success': False, 'message': '配置必须是列表'}), 400
-    
+
+    subscription = _resolve_subscription(data.get('subscription_id'))
     try:
-        # 获取当前最大排序值
-        max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-        
-        # 如果指定了订阅分组，先获取订阅对象
-        subscription = None
-        if subscription_id:
-            subscription = Subscription.query.get(subscription_id)
-        
+        base_order = _next_node_order()
         created_count = 0
         for config in configs:
-            # 验证必要字段
-            if 'name' not in config or 'type' not in config or 'proxies' not in config:
+            try:
+                config = _validate_relay_config(config)
+            except XuiApiError:
                 continue
-            
-            if config['type'] != 'relay':
-                continue
-            
-            if not isinstance(config['proxies'], list) or len(config['proxies']) < 2:
-                continue
-            
-            # 创建relay节点
-            node = Node(
-                name=config['name'],
-                original_name=config['name'],
-                protocol='relay',
-                subscription_id=None,
-                order=max_order + created_count + 1
-            )
-            node.set_config(_bind_chain_links(config))
-            
-            db.session.add(node)
-            
-            # 添加到多对多关系
-            if subscription:
-                node.subscriptions.append(subscription)
-            
+            _create_node_from_proxy(config, subscription=subscription, order=base_order + created_count)
             created_count += 1
-        
+
         db.session.commit()
-        
         return jsonify({
             'success': True,
             'count': created_count,
             'message': f'成功创建 {created_count} 个链式节点'
         })
-    
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        return _internal_error_response('批量创建链式节点失败，请查看服务日志', 'batch relay create failed')
 
 
 @app.route('/api/nodes/batch-dialer-proxy', methods=['POST'])
 @login_required
 def batch_create_dialer_proxy_nodes():
     """批量创建 dialer-proxy 链式代理节点（新方式）"""
-    data = request.get_json()
+    data = _json_body()
     configs = data.get('configs', [])
-    subscription_id = data.get('subscription_id')
-    
     if not configs:
         return jsonify({'success': False, 'message': '配置列表不能为空'}), 400
-    
     if not isinstance(configs, list):
         return jsonify({'success': False, 'message': '配置必须是列表'}), 400
-    
+
+    subscription = _resolve_subscription(data.get('subscription_id'))
     try:
-        # 获取当前最大排序值
-        max_order = db.session.query(db.func.max(Node.order)).scalar() or 0
-        
-        # 如果指定了订阅分组，先获取订阅对象
-        subscription = None
-        if subscription_id:
-            subscription = Subscription.query.get(subscription_id)
-        
+        base_order = _next_node_order()
         created_count = 0
         for config in configs:
-            # 验证必要字段
-            if 'name' not in config or 'backNodeId' not in config or not (config.get('frontNodeId') or config.get('frontNodeName')):
+            if not isinstance(config, dict):
                 continue
-            
-            # 获取后置节点的完整配置
-            back_node = Node.query.get(config['backNodeId'])
+            name = config.get('name')
+            if not isinstance(name, str) or not name.strip() or 'backNodeId' not in config \
+                    or not (config.get('frontNodeId') or config.get('frontNodeName')):
+                continue
+
+            back_node = db.session.get(Node, _int_or_zero(config['backNodeId']))
             front_id = config.get('frontNodeId')
             if front_id:
-                front_node = db.session.get(Node, front_id)
+                front_node = db.session.get(Node, _int_or_zero(front_id))
             else:
                 matching = Node.query.filter_by(name=config['frontNodeName']).limit(2).all()
                 if len(matching) > 1:
@@ -2976,64 +3718,37 @@ def batch_create_dialer_proxy_nodes():
             if not back_node or not front_node or back_node.id == front_node.id:
                 continue
 
-            back_config = back_node.get_config()
-            
-            # 复制后置节点配置
-            new_config = back_config.copy()
-            
-            # 修改名称
-            new_config['name'] = config['name']
-            
-            # 添加 dialer-proxy 指向前置节点
+            new_config = _strip_internal_keys(back_node.get_config())
+            new_config['name'] = name.strip()
             new_config['dialer-proxy'] = front_node.name
-
-            # 记录链式依赖。生成订阅时会把这些节点隐藏写入 proxies，
-            # 但不会放进 proxy-groups 里展示。
+            # 记录链式依赖：生成订阅时这些节点隐藏写入 proxies，但不放进 proxy-groups。
             new_config['__chain_dependencies'] = [front_node.name, back_node.name]
             new_config['__chain_links'] = {
                 'dialer': [front_node.id],
                 'sources': [front_node.id, back_node.id],
             }
 
-            # 处理 UDP 设置
-            if config.get('enableUdp'):
+            if _parse_bool(config.get('enableUdp'), False):
                 new_config['udp'] = True
-                if 'disable-udp' in new_config:
-                    del new_config['disable-udp']
+                new_config.pop('disable-udp', None)
             else:
                 new_config['disable-udp'] = True
-                if 'udp' in new_config:
-                    del new_config['udp']
-            
-            # 创建新节点
-            node = Node(
-                name=config['name'],
-                original_name=config['name'],
-                protocol=back_node.protocol,  # 保持原协议类型
-                subscription_id=None,
-                order=max_order + created_count + 1
-            )
-            node.set_config(_bind_chain_links(new_config))
-            
-            db.session.add(node)
-            
-            # 添加到多对多关系
-            if subscription:
-                node.subscriptions.append(subscription)
-            
+                new_config.pop('udp', None)
+
+            node = _create_node_from_proxy(new_config, subscription=subscription,
+                                           order=base_order + created_count, keep_internal=True)
+            node.protocol = back_node.protocol
             created_count += 1
-        
+
         db.session.commit()
-        
         return jsonify({
             'success': True,
             'count': created_count,
             'message': f'成功创建 {created_count} 个 dialer-proxy 链式节点'
         })
-    
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        return _internal_error_response('批量创建 dialer-proxy 节点失败，请查看服务日志', 'batch dialer-proxy create failed')
 
 
 # ============ 用户管理 API ============
@@ -3073,11 +3788,8 @@ def _serialize_user_node_assignment(assignment):
 
 
 def _user_traffic_used_bytes(user):
-    legacy_used = sum(int(assignment.traffic_used or 0) for assignment in (user.node_assignments or []))
-    xui_used = sum(int(mapping.traffic_used or 0) for mapping in (user.xui_clients or []))
-    if legacy_used or xui_used:
-        return legacy_used + xui_used
-    return int(user.traffic_used or 0)
+    """用户累计已用流量（账本值）。由同步累加 3x-ui 增量，管理员可手动重设。"""
+    return max(int(user.traffic_used or 0), 0)
 
 
 def _serialize_user(user):
@@ -3121,8 +3833,9 @@ def _serialize_user(user):
 
 def _user_subscription_userinfo(user):
     total = int(user.traffic_limit or 0)
-    upload = sum(mapping.traffic_up or 0 for mapping in user.xui_clients)
-    download = max(_user_traffic_used_bytes(user) - upload, 0)
+    used = _user_traffic_used_bytes(user)
+    upload = min(sum(mapping.traffic_up or 0 for mapping in user.xui_clients), used)
+    download = max(used - upload, 0)
     return f'upload={upload}; download={download}; total={total}; expire=0'
 
 
@@ -3131,35 +3844,39 @@ def _user_subscription_userinfo(user):
 def manage_users():
     """获取或添加用户（分组）"""
     if request.method == 'GET':
-        users = User.query.all()
+        users = User.query.options(
+            selectinload(User.subscriptions).selectinload(Subscription.nodes),
+            selectinload(User.node_assignments).selectinload(UserNode.node),
+            selectinload(User.xui_clients),
+            selectinload(User.template),
+        ).order_by(User.id).all()
         return jsonify([_serialize_user(u) for u in users])
-    
-    # POST - 添加用户（分组）
-    data = request.get_json()
+
+    data = _json_body()
     username = data.get('username')
     remark = data.get('remark', '')
     try:
         traffic_limit = _gb_to_bytes(data.get('traffic_limit_gb'), 0)
     except XuiApiError as e:
         return jsonify({'success': False, 'message': e.message}), 400
-    
-    if not username:
+
+    if not isinstance(username, str) or not username.strip():
         return jsonify({'success': False, 'message': '名称不能为空'}), 400
-    
-    # 检查用户名是否已存在
+    username = username.strip()
+
     if User.query.filter_by(username=username).first():
         return jsonify({'success': False, 'message': '名称已存在'}), 400
-    
+
     user = User(
         username=username,
-        remark=remark,
+        remark=remark if isinstance(remark, str) else '',
         traffic_limit=traffic_limit,
         subscription_token=secrets.token_urlsafe(32)
     )
-    
+
     db.session.add(user)
     db.session.commit()
-    
+
     return jsonify({
         'success': True,
         'id': user.id,
@@ -3167,54 +3884,112 @@ def manage_users():
     })
 
 
-def _delete_managed_xui_client(mapping):
+def _xui_remote_client_exists(backend_id, email):
+    """通过客户端列表确认远端是否仍存在该客户端；无法确认时抛出 XuiApiError。"""
+    clients = _xui_obj(_xui_request('GET', '/panel/api/clients/list', config_id=backend_id))
+    if not isinstance(clients, list):
+        raise XuiApiError('3x-ui 客户端列表返回格式无效', 502)
+    return any(isinstance(item, dict) and item.get('email') == email for item in clients)
+
+
+def _delete_remote_xui_client(backend_id, email):
+    """删除远端客户端。返回 (成功, 失败时的 XuiApiError)。
+
+    3x-ui 对不存在的客户端可能返回 HTTP 200 + success:false，因此删除失败后再查询一次，
+    确认客户端已不存在时视为删除成功。
+    """
     try:
-        _xui_request('POST', f'/panel/api/clients/del/{quote_plus(mapping.client_email)}',
-                     config_id=mapping.backend_id)
+        _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
+        return True, None
     except XuiApiError as error:
-        if error.status_code != 404:
-            raise
+        try:
+            if not _xui_remote_client_exists(backend_id, email):
+                app.logger.info('3x-ui 客户端 %s 已不存在，按删除成功处理', email)
+                return True, None
+        except XuiApiError:
+            pass
+        return False, error
+
+
+def _request_force_flag():
+    return _parse_bool(request.args.get('force'), False)
 
 
 @app.route('/api/users/<int:user_id>', methods=['PUT', 'DELETE'])
 @login_required
 def update_user(user_id):
     """更新或删除用户（分组）"""
-    user = User.query.get_or_404(user_id)
-    
+    user = db.get_or_404(User, user_id)
+
     if request.method == 'DELETE':
-        try:
-            for mapping in user.xui_clients:
-                _delete_managed_xui_client(mapping)
-        except XuiApiError as error:
-            return _xui_error_response(error)
+        force = _request_force_flag()
+        targets = [(mapping.id, mapping.backend_id, mapping.client_email) for mapping in user.xui_clients]
+        db.session.rollback()  # 网络请求期间不持有数据库事务
+
+        results = []
+        failed = []
+        for mapping_id, backend_id, email in targets:
+            ok, error = _delete_remote_xui_client(backend_id, email)
+            results.append({
+                'mapping_id': mapping_id, 'backend_id': backend_id, 'client_email': email,
+                'deleted': ok, 'message': '' if ok else error.message,
+            })
+            if not ok:
+                failed.append((mapping_id, error))
+
+        user = db.get_or_404(User, user_id)
+        if failed and not force:
+            # 远端已删除的部分同步删除本地映射，避免“远端没了、本地还在”的半状态。
+            deleted_ids = {item['mapping_id'] for item in results if item['deleted']}
+            for mapping in list(user.xui_clients):
+                if mapping.id in deleted_ids:
+                    db.session.delete(mapping)
+            db.session.commit()
+            first_error = failed[0][1]
+            status_code = first_error.status_code if first_error.status_code and first_error.status_code < 500 else 502
+            return jsonify({
+                'success': False,
+                'message': f'{len(failed)} 个 3x-ui 客户端删除失败，用户未删除；确认后可强制删除（force=1）',
+                'results': results,
+            }), status_code
+
         db.session.delete(user)
         db.session.commit()
-        return jsonify({'success': True})
-    
-    # PUT - 更新用户（分组）
-    data = request.get_json()
-    
+        response = {'success': True, 'results': results}
+        if failed:
+            response['warning'] = f'{len(failed)} 个 3x-ui 客户端删除失败，已按强制删除移除本地数据，请到面板手动清理'
+        return jsonify(response)
+
+    data = _json_body()
+
     if 'username' in data:
-        # 检查新名称是否已存在
-        existing = User.query.filter(User.username == data['username'], User.id != user_id).first()
+        username = data.get('username')
+        if not isinstance(username, str) or not username.strip():
+            return jsonify({'success': False, 'message': '名称不能为空'}), 400
+        existing = User.query.filter(User.username == username.strip(), User.id != user_id).first()
         if existing:
             return jsonify({'success': False, 'message': '名称已存在'}), 400
-        user.username = data['username']
-    
+        user.username = username.strip()
+
     if 'remark' in data:
-        user.remark = data['remark']
-    
+        user.remark = data['remark'] if isinstance(data['remark'], str) else ''
+
     try:
         _update_custom_subscription_slug(user, data)
     except ValueError as error:
         return jsonify({'success': False, 'message': str(error)}), 400
-    
+
     if 'template_id' in data:
-        user.template_id = data['template_id'] if data['template_id'] else None
-    
+        template_id = data['template_id']
+        if template_id:
+            if db.session.get(Template, _int_or_zero(template_id)) is None:
+                return jsonify({'success': False, 'message': '模板不存在'}), 400
+            user.template_id = _int_or_zero(template_id)
+        else:
+            user.template_id = None
+
     if 'enabled' in data:
-        user.enabled = data['enabled']
+        user.enabled = _parse_bool(data['enabled'], bool(user.enabled))
 
     if 'traffic_limit_gb' in data:
         try:
@@ -3223,11 +3998,12 @@ def update_user(user_id):
             return jsonify({'success': False, 'message': e.message}), 400
 
     if 'traffic_used_gb' in data:
+        # 管理员修改已用流量 = 重设账本基线；之后同步只会在此基础上累加新增流量。
         try:
             user.traffic_used = _gb_to_bytes(data.get('traffic_used_gb'), user.traffic_used or 0)
         except XuiApiError as e:
             return jsonify({'success': False, 'message': e.message}), 400
-    
+
     db.session.commit()
     return jsonify({'success': True})
 
@@ -3235,13 +4011,14 @@ def update_user(user_id):
 @app.route('/api/users/<int:user_id>/xui-clients', methods=['GET', 'POST'])
 @login_required
 def manage_user_xui_clients(user_id):
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
 
     if request.method == 'GET':
-        sync_enabled = request.args.get('sync', '0') not in {'0', 'false', 'False'}
-        include_inbounds = request.args.get('include_inbounds', '1') not in {'0', 'false', 'False'}
+        sync_enabled = _parse_bool(request.args.get('sync'), False)
+        include_inbounds = _parse_bool(request.args.get('include_inbounds'), True)
         if sync_enabled:
             _sync_user_xui_clients(user)
+            db.session.commit()
 
         backends = XuiConfig.query.order_by(XuiConfig.id.asc()).all()
         selected_backend_id = request.args.get('backend_id')
@@ -3256,12 +4033,13 @@ def manage_user_xui_clients(user_id):
                 inbound_map, _client_map = _xui_fetch_client_state(backend_id)
                 for inbound in inbound_map.values():
                     supported, reason = _xui_inbound_support_status(inbound)
-                    item = dict(inbound)
+                    item = {key: value for key, value in inbound.items() if not key.startswith('_')}
                     item['subscription_supported'] = supported
                     item['unsupported_reason'] = reason
                     inbounds.append(item)
             except (TypeError, ValueError):
                 inbound_error = '后端 ID 不正确'
+                selected_backend_id = None
             except XuiApiError as e:
                 inbound_error = e.message
 
@@ -3269,13 +4047,13 @@ def manage_user_xui_clients(user_id):
             'success': True,
             'clients': [_serialize_user_xui_client(item) for item in user.xui_clients],
             'backends': [backend.to_public_dict() for backend in backends],
-            'selected_backend_id': int(selected_backend_id) if selected_backend_id not in (None, '') else None,
+            'selected_backend_id': _int_or_zero(selected_backend_id) or None,
             'inbounds': sorted(inbounds, key=lambda item: (item.get('remark') or '', item.get('id') or 0)),
             'inbound_error': inbound_error,
             'include_inbounds': include_inbounds
         })
 
-    data = request.get_json() or {}
+    data = _json_body()
     created_remote = []
     backend_id = None
     try:
@@ -3289,47 +4067,50 @@ def manage_user_xui_clients(user_id):
         if not inbound_ids:
             raise XuiApiError('请选择至少一个 3x-ui 入站', 400)
 
+        # 1) 远端读取 + 本地校验（只读）
         inbound_map, client_map = _xui_fetch_client_state(backend_id)
-        created_mappings = []
+        plans = []
+        reserved_names = set()
         for inbound_id in inbound_ids:
             inbound = inbound_map.get(inbound_id)
             if not inbound:
                 raise XuiApiError(f'入站不存在: {inbound_id}', 400)
-            mapping, _ = _create_user_xui_client_mapping(
-                user, backend_id, inbound, data, client_map=client_map, created_remote_emails=created_remote
-            )
-            created_mappings.append(mapping)
+            plans.append(_plan_user_xui_client(user, backend_id, inbound, data, client_map, reserved_names))
+        db.session.rollback()
 
-        db.session.flush()
-        _sync_user_xui_clients(user)
-        return jsonify({
-            'success': True,
-            'count': len(created_mappings),
-            'clients': [_serialize_user_xui_client(item) for item in created_mappings]
-        })
+        # 2) 远端创建（期间不持有数据库事务）
+        for plan in plans:
+            _execute_user_xui_client_plan(plan, backend_id, created_remote)
+
+        # 3) 短事务写本地映射；失败则补偿删除本次新建的远端客户端
+        user = db.session.get(User, user_id)
+        created_mappings = [_mapping_from_plan(user, backend_id, plan) for plan in plans]
+        db.session.add_all(created_mappings)
+        db.session.commit()
+        created_ids = [mapping.id for mapping in created_mappings]
     except XuiApiError as e:
         db.session.rollback()
-        for email in created_remote:
-            try:
-                _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui client after local error: %s", email)
+        _cleanup_remote_xui_objects(backend_id, created_remote)
         return _xui_error_response(e)
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        for email in created_remote:
-            try:
-                _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui client after exception: %s", email)
-        return jsonify({'success': False, 'message': str(e)}), 500
+        _cleanup_remote_xui_objects(backend_id, created_remote)
+        return _internal_error_response('绑定 3x-ui 入站失败，请查看服务日志', 'bind 3x-ui inbound failed')
+
+    _sync_user_after_change(user_id)
+    created = [db.session.get(UserXuiClient, mapping_id) for mapping_id in created_ids]
+    return jsonify({
+        'success': True,
+        'count': len(created),
+        'clients': [_serialize_user_xui_client(item) for item in created if item is not None]
+    })
 
 
 @app.route('/api/users/<int:user_id>/xui-clients/create-inbound', methods=['POST'])
 @login_required
 def create_user_xui_inbound_client(user_id):
-    user = User.query.get_or_404(user_id)
-    data = request.get_json() or {}
+    user = db.get_or_404(User, user_id)
+    data = _json_body()
     created_remote_emails = []
     created_inbound_id = None
     backend_id = None
@@ -3349,6 +4130,8 @@ def create_user_xui_inbound_client(user_id):
         supported, reason = _xui_inbound_support_status(normalized_inbound)
         if not supported:
             raise XuiApiError(reason, 400)
+        client_data = data.get('client') if isinstance(data.get('client'), dict) else {}
+        db.session.rollback()
 
         before_inbounds = _xui_fetch_inbound_list(backend_id)
         requested_port = int(inbound_payload.get('port') or 0)
@@ -3370,60 +4153,46 @@ def create_user_xui_inbound_client(user_id):
         )
         created_inbound_id = int(created_inbound.get('id') or 0)
         if created_inbound_id <= 0:
+            created_inbound_id = None
             raise XuiApiError('入站已创建，但新入站 ID 不正确', 502)
 
         inbound_map, client_map = _xui_fetch_client_state(backend_id)
         created_inbound = inbound_map.get(created_inbound_id, created_inbound)
-        mapping, _email = _create_user_xui_client_mapping(
-            user,
-            backend_id,
-            created_inbound,
-            data.get('client') or {},
-            client_map=client_map,
-            created_remote_emails=created_remote_emails
-        )
-        db.session.flush()
-        _sync_user_xui_clients(user)
+        user = db.session.get(User, user_id)
+        plan = _plan_user_xui_client(user, backend_id, created_inbound, client_data, client_map=client_map)
+        db.session.rollback()
+        _execute_user_xui_client_plan(plan, backend_id, created_remote_emails)
 
-        return jsonify({
-            'success': True,
-            'message': '入站节点已创建并挂到用户',
-            'inbound': created_inbound,
-            'client': _serialize_user_xui_client(mapping)
-        })
+        user = db.session.get(User, user_id)
+        mapping = _mapping_from_plan(user, backend_id, plan)
+        db.session.add(mapping)
+        db.session.commit()
+        mapping_id = mapping.id
     except XuiApiError as e:
         db.session.rollback()
-        for email in created_remote_emails:
-            try:
-                _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui client after create-inbound error: %s", email)
-        if created_inbound_id:
-            try:
-                _xui_request('POST', f'/panel/api/inbounds/del/{created_inbound_id}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui inbound after create-inbound error: %s", created_inbound_id)
+        _cleanup_remote_xui_objects(backend_id, created_remote_emails, created_inbound_id)
         return _xui_error_response(e)
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        for email in created_remote_emails:
-            try:
-                _xui_request('POST', f'/panel/api/clients/del/{quote_plus(email)}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui client after create-inbound exception: %s", email)
-        if created_inbound_id:
-            try:
-                _xui_request('POST', f'/panel/api/inbounds/del/{created_inbound_id}', config_id=backend_id)
-            except Exception:
-                app.logger.warning("failed to clean up remote 3x-ui inbound after create-inbound exception: %s", created_inbound_id)
-        return jsonify({'success': False, 'message': str(e)}), 500
+        _cleanup_remote_xui_objects(backend_id, created_remote_emails, created_inbound_id)
+        return _internal_error_response('创建入站并绑定用户失败，请查看服务日志', 'create inbound for user failed')
+
+    _sync_user_after_change(user_id)
+    mapping = db.session.get(UserXuiClient, mapping_id)
+    return jsonify({
+        'success': True,
+        'message': '入站节点已创建并挂到用户',
+        'inbound': {key: value for key, value in created_inbound.items() if not key.startswith('_')},
+        'client': _serialize_user_xui_client(mapping)
+    })
 
 
 @app.route('/api/users/<int:user_id>/xui-clients/sync', methods=['POST'])
 @login_required
 def sync_user_xui_clients(user_id):
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
     _sync_user_xui_clients(user)
+    db.session.commit()
     return jsonify({
         'success': True,
         'clients': [_serialize_user_xui_client(item) for item in user.xui_clients]
@@ -3456,9 +4225,9 @@ def _normalize_subscription_endpoint_override(data):
 @app.route('/api/users/<int:user_id>/xui-clients/<int:mapping_id>/subscription-endpoint', methods=['PUT'])
 @login_required
 def update_user_xui_subscription_endpoint(user_id, mapping_id):
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
     mapping = UserXuiClient.query.filter_by(id=mapping_id, user_id=user.id).first_or_404()
-    data = request.get_json() or {}
+    data = _json_body()
 
     try:
         host, port = _normalize_subscription_endpoint_override(data)
@@ -3478,48 +4247,76 @@ def update_user_xui_subscription_endpoint(user_id, mapping_id):
 @app.route('/api/users/<int:user_id>/xui-clients/<int:mapping_id>', methods=['PUT', 'DELETE'])
 @login_required
 def update_user_xui_client(user_id, mapping_id):
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
     mapping = UserXuiClient.query.filter_by(id=mapping_id, user_id=user.id).first_or_404()
     encoded_email = quote_plus(mapping.client_email)
 
-    try:
-        if request.method == 'DELETE':
-            _delete_managed_xui_client(mapping)
+    if request.method == 'DELETE':
+        force = _request_force_flag()
+        backend_id, email = mapping.backend_id, mapping.client_email
+        db.session.rollback()
+        ok, error = _delete_remote_xui_client(backend_id, email)
+        if not ok and not force:
+            return _xui_error_response(error)
+        mapping = UserXuiClient.query.filter_by(id=mapping_id, user_id=user_id).first()
+        if mapping is not None:
+            # 已计入用户账本的流量保留，删除绑定不会清零用户已用流量。
             db.session.delete(mapping)
-            _recalculate_user_traffic_used(user)
             db.session.commit()
-            return jsonify({'success': True})
+        response = {'success': True}
+        if not ok:
+            response['warning'] = f'3x-ui 客户端删除失败（{error.message}），已按强制删除移除本地绑定，请到面板手动清理'
+        return jsonify(response)
 
-        data = request.get_json() or {}
-        current_data = _xui_request('GET', f'/panel/api/clients/get/{encoded_email}', config_id=mapping.backend_id)
-        current_obj = _xui_obj(current_data) or {}
-        current_client = current_obj.get('client') if isinstance(current_obj, dict) else {}
+    try:
+        data = _json_body()
+        display_name = None
+        if 'display_name' in data:
+            display_name = (data.get('display_name') or '').strip() if isinstance(data.get('display_name'), (str, type(None))) else None
+            if display_name is None:
+                raise XuiApiError('显示名称必须是字符串', 400)
+            if display_name and _unique_mapping_display_name(user, display_name, exclude_mapping_id=mapping.id) != display_name:
+                raise XuiApiError(f'该用户已有名为“{display_name}”的节点，请换一个名称', 400)
+
+        desired_enabled = _parse_bool(
+            data.get('enable'),
+            mapping.desired_enabled if mapping.desired_enabled is not None else bool(mapping.enabled)
+        )
+        allowed = bool(user.enabled) and _user_within_quota(user)
         raw_inbound = _safe_json_loads(mapping.raw_inbound, {})
         inbound_for_credentials = {
             'protocol': mapping.inbound_protocol,
             'settings': _safe_json_loads(raw_inbound.get('settings'), {})
         }
-        remote_inbound = _xui_fetch_inbound_by_id(mapping.backend_id, mapping.inbound_id)
+        backend_id, inbound_id, client_email, current_sub_id = (
+            mapping.backend_id, mapping.inbound_id, mapping.client_email, mapping.sub_id)
+        db.session.rollback()
+
+        current_data = _xui_request('GET', f'/panel/api/clients/get/{encoded_email}', config_id=backend_id)
+        current_obj = _xui_obj(current_data) or {}
+        current_client = current_obj.get('client') if isinstance(current_obj, dict) else {}
+        remote_inbound = _xui_fetch_inbound_by_id(backend_id, inbound_id)
         if remote_inbound and (
-            _xui_find_inbound_client(remote_inbound, mapping.client_email)
-            or not _xui_find_inbound_client(inbound_for_credentials, mapping.client_email)
+            _xui_find_inbound_client(remote_inbound, client_email)
+            or not _xui_find_inbound_client(inbound_for_credentials, client_email)
         ):
             inbound_for_credentials = remote_inbound
 
-        desired_enabled = bool(data.get('enable', mapping.desired_enabled
-                                       if mapping.desired_enabled is not None else mapping.enabled))
-        payload_data = {**data, 'email': mapping.client_email,
-                        'enable': desired_enabled and user.enabled and _user_within_quota(user)}
-        if not payload_data.get('sub_id') and mapping.sub_id:
-            payload_data['sub_id'] = mapping.sub_id
-        payload = _build_client_payload(payload_data, current_client)
+        applied_enable = desired_enabled and allowed
+        payload_data = {**data, 'email': client_email, 'enable': applied_enable}
+        if not payload_data.get('sub_id') and current_sub_id:
+            payload_data['sub_id'] = current_sub_id
+        payload = _build_client_payload(payload_data, current_client if isinstance(current_client, dict) else {})
         _ensure_xui_client_credentials(payload, inbound_for_credentials)
-        _xui_request('POST', f'/panel/api/clients/update/{encoded_email}', json_body=payload, config_id=mapping.backend_id)
-        mapping.desired_enabled = desired_enabled
-        if 'display_name' in data:
-            mapping.display_name = (data.get('display_name') or '').strip() or mapping.display_name
+        _xui_request('POST', f'/panel/api/clients/update/{encoded_email}', json_body=payload, config_id=backend_id)
+
+        mapping = UserXuiClient.query.filter_by(id=mapping_id, user_id=user_id).first_or_404()
+        # 期望状态已下发则清空；因用户被禁用/超额而未能启用时保留，待恢复后由同步重新启用。
+        mapping.desired_enabled = desired_enabled if desired_enabled != applied_enable else None
+        if display_name:
+            mapping.display_name = display_name
         _cache_user_xui_mapping(mapping, inbound=remote_inbound, client=_normalize_xui_client({
-            **payload, 'traffic': {'up': mapping.traffic_up, 'down': mapping.traffic_down}
+            **payload, 'traffic': {'up': mapping.last_seen_up or 0, 'down': mapping.last_seen_down or 0}
         }))
         db.session.commit()
         return jsonify({'success': True, 'client': _serialize_user_xui_client(mapping)})
@@ -3532,7 +4329,7 @@ def update_user_xui_client(user_id, mapping_id):
 @login_required
 def manage_user_nodes(user_id):
     """Manage nodes directly assigned to a user, including per-node limits."""
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
 
     if request.method == 'GET':
         assignments = sorted(
@@ -3544,7 +4341,7 @@ def manage_user_nodes(user_id):
         )
         return jsonify([_serialize_user_node_assignment(assignment) for assignment in assignments])
 
-    data = request.get_json() or {}
+    data = _json_body()
     raw_assignments = data.get('assignments')
     if raw_assignments is None and 'node_ids' in data:
         raw_assignments = [{'node_id': node_id} for node_id in data.get('node_ids') or []]
@@ -3595,12 +4392,14 @@ def manage_user_nodes(user_id):
     UserNode.query.filter_by(user_id=user.id).delete(synchronize_session=False)
     db.session.flush()
 
+    usage_delta = 0
     for item in normalized:
         traffic_used = (
             item['traffic_used']
             if item['traffic_used'] is not None
             else existing_usage.get(item['node_id'], 0)
         )
+        usage_delta += int(traffic_used or 0) - int(existing_usage.get(item['node_id'], 0) or 0)
         db.session.add(UserNode(
             user_id=user.id,
             node_id=item['node_id'],
@@ -3609,7 +4408,8 @@ def manage_user_nodes(user_id):
             expiry_time=item['expiry_time']
         ))
 
-    _recalculate_user_traffic_used(user)
+    # 账本：只计入手工修改的差额；移除节点分配不会扣减已经发生的用量。
+    _adjust_user_traffic(user, usage_delta)
     db.session.commit()
 
     return jsonify({'success': True, 'count': len(normalized)})
@@ -3619,8 +4419,8 @@ def manage_user_nodes(user_id):
 @login_required
 def create_user_node(user_id):
     """Create a node from the user modal and assign it to this user."""
-    user = User.query.get_or_404(user_id)
-    data = request.get_json() or {}
+    user = db.get_or_404(User, user_id)
+    data = _json_body()
 
     try:
         proxy = _parse_node_config_input(data.get('url'))
@@ -3635,14 +4435,14 @@ def create_user_node(user_id):
             expiry_time=_coerce_ms_timestamp(data.get('expiry_time'), 0)
         )
         db.session.add(assignment)
-        _recalculate_user_traffic_used(user)
+        _adjust_user_traffic(user, assignment.traffic_used or 0)
         db.session.commit()
     except XuiApiError as e:
         db.session.rollback()
         return jsonify({'success': False, 'message': e.message}), e.status_code
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        return _internal_error_response('创建节点失败，请查看服务日志', 'create user node failed')
 
     return jsonify({
         'success': True,
@@ -3660,61 +4460,79 @@ def create_user_node(user_id):
 @login_required
 def manage_user_subscriptions(user_id):
     """获取或设置用户的订阅"""
-    user = User.query.get_or_404(user_id)
-    
+    user = db.get_or_404(User, user_id)
+
     if request.method == 'GET':
         return jsonify([{
             'id': s.id,
             'name': s.name,
+            'enabled': bool(s.enabled) if s.enabled is not None else True,
             'subscription_token': s.subscription_token,
             'node_count': len(s.nodes),
-            'created_at': s.created_at.strftime('%Y-%m-%d %H:%M:%S')
+            'created_at': s.created_at.strftime('%Y-%m-%d %H:%M:%S') if s.created_at else None
         } for s in user.subscriptions])
-    
-    # POST - 设置用户订阅（分配订阅给用户）
-    data = request.get_json()
-    subscription_ids = data.get('subscription_ids', [])
-    
-    # 清空当前用户的所有订阅关联
-    user.subscriptions = []
-    
-    # 添加新的订阅关联（多对多，不会影响其他用户）
-    if subscription_ids:
-        subscriptions = Subscription.query.filter(Subscription.id.in_(subscription_ids)).all()
-        user.subscriptions = subscriptions
-    
+
+    data = _json_body()
+    subscription_ids = _id_list(data.get('subscription_ids'), 'subscription_ids')
+    user.subscriptions = Subscription.query.filter(Subscription.id.in_(subscription_ids)).all() if subscription_ids else []
     db.session.commit()
-    
-    return jsonify({'success': True, 'count': len(subscription_ids)})
+
+    return jsonify({'success': True, 'count': len(user.subscriptions)})
 
 
 @app.route('/api/users/<int:user_id>/regenerate-token', methods=['POST'])
 @login_required
 def regenerate_user_token(user_id):
     """重新生成用户订阅令牌"""
-    user = User.query.get_or_404(user_id)
+    user = db.get_or_404(User, user_id)
     user.subscription_token = secrets.token_urlsafe(32)
     user.legacy_slug_enabled = False
     db.session.commit()
-    
+
     return jsonify({'success': True, 'token': user.subscription_token})
 
 
 # ============ 订阅接口 ============
 
+def _sort_nodes_for_output(nodes):
+    return sorted(nodes, key=lambda n: (n.order if n.order is not None else 0, n.id))
+
+
+def _collect_user_subscription_sources(user):
+    """Clash 与 Shadowrocket 共用：用户可见的节点（订阅分组 + 直接分配，去重排序）与 3x-ui 节点。"""
+    nodes = []
+    for subscription in user.subscriptions:
+        nodes.extend(subscription.nodes)
+    nodes.extend(assignment.node for assignment in _active_user_node_assignments(user) if assignment.node)
+    nodes = _sort_nodes_for_output(_dedupe_nodes(nodes))
+    return nodes, _build_xui_subscription_proxies(user)
+
+
+def _template_content_for(entity):
+    if not entity.template_id:
+        return None
+    template = db.session.get(Template, entity.template_id)
+    return template.content if template else None
+
+
+def _load_subscription_user(token):
+    user = _subscription_by_credential(User, token)
+    if not user or not user.enabled:
+        return None, ("Invalid subscription", 404)
+    if not _user_within_quota(user):
+        return None, ("Traffic limit exceeded", 403)
+    return user, None
+
+
 @app.route('/sub/user/<token>')
 def user_subscription(token):
     """用户订阅接口（支持自定义后缀和系统token）"""
     started_at = time.perf_counter()
-    stats = {}
+    build_version = _current_subscription_cache_version()
 
-    user = _subscription_by_credential(User, token)
-    
-    if not user or not user.enabled:
-        return "Invalid subscription", 404
-
-    if not _user_within_quota(user):
-        return "Traffic limit exceeded", 403
+    user, error = _load_subscription_user(token)
+    if error:
+        return error
 
     use_subscription_cache = not bool(user.node_assignments or user.xui_clients)
     if use_subscription_cache:
@@ -3722,45 +4540,28 @@ def user_subscription(token):
         if cache_entry:
             _log_subscription_timing('user', user.username, 'HIT', cache_entry.get('stats', {}), started_at)
             return _make_subscription_response(cache_entry, 'HIT')
-    
-    # 获取用户的所有订阅下的所有节点，并按排序字段排序
+
     collect_start = time.perf_counter()
-    all_nodes = []
-    for subscription in user.subscriptions:
-        all_nodes.extend(subscription.nodes)
-    direct_assignments = _active_user_node_assignments(user)
-    all_nodes.extend([assignment.node for assignment in direct_assignments if assignment.node])
-    all_nodes = _dedupe_nodes(all_nodes)
-    xui_proxies = _build_xui_subscription_proxies(user)
-    stats['collect_ms'] = (time.perf_counter() - collect_start) * 1000
-    
+    all_nodes, xui_proxies = _collect_user_subscription_sources(user)
+    collect_ms = (time.perf_counter() - collect_start) * 1000
+
     if not all_nodes and not xui_proxies:
         return "No nodes available", 404
-    
-    # 按order字段排序节点
-    all_nodes.sort(key=lambda n: (n.order if hasattr(n, 'order') and n.order is not None else 0, n.id))
-    
-    # 如果用户设置了模板，使用模板生成
-    template_content = None
-    if user.template_id:
-        template = Template.query.get(user.template_id)
-        if template:
-            template_content = template.content
 
-    filename = f'clash_{user.username}.yaml'
     cache_entry = _build_subscription_cache_entry(
         'user',
         user.id,
         user.username,
-        filename,
+        f'clash_{user.username}.yaml',
         all_nodes,
         f"🚀 {user.username} 专属",
-        template_content,
+        _template_content_for(user),
         subscription_userinfo=_user_subscription_userinfo(user),
         extra_proxies=xui_proxies,
-        store=use_subscription_cache
+        store=use_subscription_cache,
+        build_version=build_version
     )
-    cache_entry['stats']['collect_ms'] = stats['collect_ms']
+    cache_entry['stats']['collect_ms'] = collect_ms
     _log_subscription_timing('user', user.username, 'MISS', cache_entry['stats'], started_at)
 
     return _make_subscription_response(cache_entry, 'MISS')
@@ -3770,43 +4571,24 @@ def user_subscription(token):
 def user_shadowrocket_subscription(token):
     """用户 Shadowrocket 订阅接口（Base64 编码的标准分享链接列表）。"""
     started_at = time.perf_counter()
+    build_version = _current_subscription_cache_version()
 
-    user = _subscription_by_credential(User, token)
-
-    if not user or not user.enabled:
-        return "Invalid subscription", 404
-
-    if not _user_within_quota(user):
-        return "Traffic limit exceeded", 403
+    user, error = _load_subscription_user(token)
+    if error:
+        return error
 
     use_subscription_cache = not bool(user.node_assignments or user.xui_clients)
     if use_subscription_cache:
         cache_entry = _get_subscription_cache('shadowrocket-user', user.id)
         if cache_entry:
-            _log_subscription_timing(
-                'shadowrocket-user',
-                user.username,
-                'HIT',
-                cache_entry.get('stats', {}),
-                started_at
-            )
+            _log_subscription_timing('shadowrocket-user', user.username, 'HIT',
+                                     cache_entry.get('stats', {}), started_at)
             return _make_shadowrocket_subscription_response(cache_entry, 'HIT')
 
     collect_start = time.perf_counter()
-    all_nodes = []
-    for subscription in user.subscriptions:
-        all_nodes.extend(subscription.nodes)
-    direct_assignments = _active_user_node_assignments(user)
-    all_nodes.extend([assignment.node for assignment in direct_assignments if assignment.node])
-    all_nodes = _dedupe_nodes(all_nodes)
-    all_nodes.sort(key=lambda n: (n.order if hasattr(n, 'order') and n.order is not None else 0, n.id))
-
-    proxy_configs = []
-    for node in all_nodes:
-        config = node.get_config()
-        config['name'] = node.name
-        proxy_configs.append(config)
-    proxy_configs.extend(_build_xui_subscription_proxies(user))
+    all_nodes, xui_proxies = _collect_user_subscription_sources(user)
+    # 与 Clash 订阅使用同一套命名（重名节点加后缀），保证两种格式节点名一致。
+    proxy_configs = _append_extra_proxies(_build_proxy_configs_with_chain_dependencies(all_nodes), xui_proxies)
     collect_ms = (time.perf_counter() - collect_start) * 1000
 
     if not proxy_configs:
@@ -3829,7 +4611,7 @@ def user_shadowrocket_subscription(token):
         'subscription_userinfo': _user_subscription_userinfo(user),
         'stats': {
             'node_count': len(all_nodes),
-            'extra_proxy_count': len(proxy_configs) - len(all_nodes),
+            'extra_proxy_count': len(xui_proxies),
             'proxy_count': node_count,
             'yaml_bytes': len(body),
             'collect_ms': collect_ms,
@@ -3840,17 +4622,11 @@ def user_shadowrocket_subscription(token):
     }
 
     if use_subscription_cache:
-        cache_entry = _store_subscription_cache('shadowrocket-user', user.id, cache_entry)
+        cache_entry = _store_subscription_cache('shadowrocket-user', user.id, cache_entry, build_version)
     else:
-        cache_entry['version'] = _subscription_cache_version
+        cache_entry['version'] = build_version
 
-    _log_subscription_timing(
-        'shadowrocket-user',
-        user.username,
-        'MISS',
-        cache_entry['stats'],
-        started_at
-    )
+    _log_subscription_timing('shadowrocket-user', user.username, 'MISS', cache_entry['stats'], started_at)
     return _make_shadowrocket_subscription_response(cache_entry, 'MISS')
 
 
@@ -3858,44 +4634,35 @@ def user_shadowrocket_subscription(token):
 def subscription_access(token):
     """订阅分组访问接口（支持自定义后缀和系统token）"""
     started_at = time.perf_counter()
-    stats = {}
+    build_version = _current_subscription_cache_version()
 
     subscription = _subscription_by_credential(Subscription, token)
-    
-    if not subscription:
+    if not subscription or subscription.enabled is False:
         return "Invalid subscription", 404
 
     cache_entry = _get_subscription_cache('subscription', subscription.id)
     if cache_entry:
         _log_subscription_timing('subscription', subscription.name, 'HIT', cache_entry.get('stats', {}), started_at)
         return _make_subscription_response(cache_entry, 'HIT')
-    
+
     if not subscription.nodes:
         return "No nodes available", 404
-    
-    # 按order字段排序节点
-    collect_start = time.perf_counter()
-    sorted_nodes = sorted(subscription.nodes, key=lambda n: (n.order if hasattr(n, 'order') and n.order is not None else 0, n.id))
-    stats['collect_ms'] = (time.perf_counter() - collect_start) * 1000
-    
-    # 如果订阅分组设置了模板，使用模板生成
-    template_content = None
-    if subscription.template_id:
-        template = Template.query.get(subscription.template_id)
-        if template:
-            template_content = template.content
 
-    filename = f'clash_{subscription.name}.yaml'
+    collect_start = time.perf_counter()
+    sorted_nodes = _sort_nodes_for_output(subscription.nodes)
+    collect_ms = (time.perf_counter() - collect_start) * 1000
+
     cache_entry = _build_subscription_cache_entry(
         'subscription',
         subscription.id,
         subscription.name,
-        filename,
+        f'clash_{subscription.name}.yaml',
         sorted_nodes,
         f"📡 {subscription.name}",
-        template_content
+        _template_content_for(subscription),
+        build_version=build_version
     )
-    cache_entry['stats']['collect_ms'] = stats['collect_ms']
+    cache_entry['stats']['collect_ms'] = collect_ms
     _log_subscription_timing('subscription', subscription.name, 'MISS', cache_entry['stats'], started_at)
 
     return _make_subscription_response(cache_entry, 'MISS')
@@ -3903,47 +4670,59 @@ def subscription_access(token):
 
 # ============ 模板管理 API ============
 
+def _validate_template_content(content):
+    """模板必须是 YAML 映射（顶层是键值对象），否则生成订阅时会出错。"""
+    if not isinstance(content, str) or not content.strip():
+        raise ApiError('模板内容不能为空', 400)
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError as e:
+        raise ApiError(f'YAML格式错误: {e}', 400)
+    if not isinstance(parsed, dict):
+        raise ApiError('模板内容必须是 YAML 映射（键值对象），不能是列表或纯文本', 400)
+    if 'proxy-groups' in parsed and not isinstance(parsed.get('proxy-groups'), list):
+        raise ApiError('模板中的 proxy-groups 必须是列表', 400)
+    if 'rules' in parsed and parsed.get('rules') is not None and not isinstance(parsed.get('rules'), list):
+        raise ApiError('模板中的 rules 必须是列表', 400)
+    return parsed
+
+
 @app.route('/api/templates', methods=['GET', 'POST'])
 @login_required
 def manage_templates():
     """获取或创建模板"""
     if request.method == 'GET':
-        templates = Template.query.all()
+        templates = Template.query.options(
+            selectinload(Template.subscriptions), selectinload(Template.users)
+        ).order_by(Template.id).all()
         return jsonify([{
             'id': t.id,
             'name': t.name,
             'description': t.description,
             'is_default': t.is_default,
-            'created_at': t.created_at.strftime('%Y-%m-%d %H:%M:%S'),
+            'created_at': t.created_at.strftime('%Y-%m-%d %H:%M:%S') if t.created_at else None,
             'usage_count': len(t.subscriptions) + len(t.users)
         } for t in templates])
-    
-    # POST - 创建新模板
-    data = request.get_json()
+
+    data = _json_body()
     name = data.get('name')
     description = data.get('description', '')
     content = data.get('content')
-    
-    if not name or not content:
+
+    if not isinstance(name, str) or not name.strip() or not content:
         return jsonify({'success': False, 'message': '模板名称和内容不能为空'}), 400
-    
-    # 验证YAML格式
-    try:
-        import yaml
-        yaml.safe_load(content)
-    except yaml.YAMLError as e:
-        return jsonify({'success': False, 'message': f'YAML格式错误: {str(e)}'}), 400
-    
+    _validate_template_content(content)
+
     template = Template(
-        name=name,
-        description=description,
+        name=name.strip(),
+        description=description if isinstance(description, str) else '',
         content=content,
         is_default=False
     )
-    
+
     db.session.add(template)
     db.session.commit()
-    
+
     return jsonify({'success': True, 'id': template.id})
 
 
@@ -3951,8 +4730,8 @@ def manage_templates():
 @login_required
 def manage_template(template_id):
     """获取、更新或删除模板"""
-    template = Template.query.get_or_404(template_id)
-    
+    template = db.get_or_404(Template, template_id)
+
     if request.method == 'GET':
         return jsonify({
             'id': template.id,
@@ -3960,52 +4739,42 @@ def manage_template(template_id):
             'description': template.description,
             'content': template.content,
             'is_default': template.is_default,
-            'created_at': template.created_at.strftime('%Y-%m-%d %H:%M:%S')
+            'created_at': template.created_at.strftime('%Y-%m-%d %H:%M:%S') if template.created_at else None
         })
-    
+
     if request.method == 'PUT':
-        data = request.get_json()
-        
+        data = _json_body()
         if 'name' in data:
-            template.name = data['name']
+            if not isinstance(data['name'], str) or not data['name'].strip():
+                return jsonify({'success': False, 'message': '模板名称不能为空'}), 400
+            template.name = data['name'].strip()
         if 'description' in data:
-            template.description = data['description']
+            template.description = data['description'] if isinstance(data['description'], str) else ''
         if 'content' in data:
-            # 验证YAML格式
-            try:
-                import yaml
-                yaml.safe_load(data['content'])
-                template.content = data['content']
-            except yaml.YAMLError as e:
-                return jsonify({'success': False, 'message': f'YAML格式错误: {str(e)}'}), 400
-        
+            _validate_template_content(data['content'])
+            template.content = data['content']
+
         db.session.commit()
         return jsonify({'success': True})
-    
-    if request.method == 'DELETE':
-        # 检查是否有订阅或用户在使用此模板
-        if template.subscriptions or template.users:
-            return jsonify({
-                'success': False, 
-                'message': f'此模板正在被 {len(template.subscriptions) + len(template.users)} 个订阅/用户使用，无法删除'
-            }), 400
-        
-        db.session.delete(template)
-        db.session.commit()
-        return jsonify({'success': True})
+
+    if template.subscriptions or template.users:
+        return jsonify({
+            'success': False,
+            'message': f'此模板正在被 {len(template.subscriptions) + len(template.users)} 个订阅/用户使用，无法删除'
+        }), 400
+
+    db.session.delete(template)
+    db.session.commit()
+    return jsonify({'success': True})
 
 
 @app.route('/api/templates/<int:template_id>/set-default', methods=['POST'])
 @login_required
 def set_default_template(template_id):
     """设置默认模板"""
-    # 取消所有模板的默认状态
+    template = db.get_or_404(Template, template_id)
     Template.query.update({'is_default': False})
-    
-    # 设置指定模板为默认
-    template = Template.query.get_or_404(template_id)
     template.is_default = True
-    
     db.session.commit()
     return jsonify({'success': True})
 
@@ -4014,76 +4783,47 @@ def set_default_template(template_id):
 @login_required
 def import_template():
     """从YAML配置文件导入模板"""
-    data = request.get_json()
+    data = _json_body()
     name = data.get('name')
     description = data.get('description', '')
     yaml_content = data.get('content')
-    
-    if not name or not yaml_content:
+
+    if not isinstance(name, str) or not name.strip() or not yaml_content:
         return jsonify({'success': False, 'message': '模板名称和内容不能为空'}), 400
-    
+
+    config = _validate_template_content(yaml_content)
+
+    proxies = config.get('proxies') if isinstance(config.get('proxies'), list) else []
+    node_names = {proxy['name'] for proxy in proxies if isinstance(proxy, dict) and isinstance(proxy.get('name'), str)}
+
+    special_policies = {'DIRECT', 'REJECT', 'PASS', 'COMPATIBLE'}
+    proxy_groups = config.get('proxy-groups') or []
+    group_names = {group['name'] for group in proxy_groups if isinstance(group, dict) and 'name' in group}
+
+    processed_groups = []
+    for group in proxy_groups:
+        if not isinstance(group, dict):
+            continue
+        processed_group = group.copy()
+        if 'proxies' in processed_group:
+            group_proxies = processed_group['proxies'] if isinstance(processed_group['proxies'], list) else []
+            # 保留特殊策略和策略组引用；具体节点统一由 PROXY_NODES 占位符替代
+            new_proxies = [proxy for proxy in group_proxies
+                           if isinstance(proxy, str) and (proxy in special_policies or proxy in group_names)]
+            new_proxies.append('PROXY_NODES')
+            processed_group['proxies'] = new_proxies
+        processed_groups.append(processed_group)
+
+    new_config = {}
+    for key, value in config.items():
+        if key == 'proxies':
+            new_config[key] = []
+        elif key == 'proxy-groups':
+            new_config[key] = processed_groups
+        else:
+            new_config[key] = value
+
     try:
-        import yaml
-        
-        # 解析YAML
-        config = yaml.safe_load(yaml_content)
-        
-        # 提取proxies中的所有节点名称
-        proxies = config.get('proxies', [])
-        node_names = set()
-        for proxy in proxies:
-            if isinstance(proxy, dict) and 'name' in proxy:
-                node_names.add(proxy['name'])
-        
-        # 特殊策略列表（不应被替换）
-        special_policies = {'DIRECT', 'REJECT', 'PASS', 'COMPATIBLE'}
-        
-        # 处理proxy-groups
-        proxy_groups = config.get('proxy-groups', [])
-        processed_groups = []
-        
-        # 收集所有策略组名称
-        group_names = {group['name'] for group in proxy_groups if isinstance(group, dict) and 'name' in group}
-        
-        for group in proxy_groups:
-            if not isinstance(group, dict):
-                continue
-                
-            processed_group = group.copy()
-            
-            if 'proxies' in processed_group and len(processed_group['proxies']) > 0:
-                new_proxies = []
-                
-                for proxy in processed_group['proxies']:
-                    # 保留特殊策略
-                    if proxy in special_policies:
-                        new_proxies.append(proxy)
-                    # 保留策略组引用
-                    elif proxy in group_names:
-                        new_proxies.append(proxy)
-                    # 其他的都是实际节点，不添加（会被PROXY_NODES替代）
-                
-                # 无论如何都添加 PROXY_NODES，这样每个组都包含所有节点
-                new_proxies.append('PROXY_NODES')
-                
-                processed_group['proxies'] = new_proxies
-            elif 'proxies' in processed_group:
-                # 如果原来proxies是空列表，也添加PROXY_NODES
-                processed_group['proxies'] = ['PROXY_NODES']
-            
-            processed_groups.append(processed_group)
-        
-        # 构建新的配置（移除proxies部分）
-        new_config = {}
-        for key, value in config.items():
-            if key == 'proxies':
-                new_config[key] = []  # 清空proxies
-            elif key == 'proxy-groups':
-                new_config[key] = processed_groups
-            else:
-                new_config[key] = value
-        
-        # 转换回YAML
         template_content = yaml.dump(
             new_config,
             Dumper=YamlDumper,
@@ -4091,28 +4831,23 @@ def import_template():
             allow_unicode=True,
             sort_keys=False
         )
-        
-        # 保存模板
-        template = Template(
-            name=name,
-            description=description,
-            content=template_content,
-            is_default=False
-        )
-        
-        db.session.add(template)
-        db.session.commit()
-        
-        return jsonify({
-            'success': True, 
-            'id': template.id,
-            'replaced_nodes': len(node_names)
-        })
-        
-    except yaml.YAMLError as e:
-        return jsonify({'success': False, 'message': f'YAML格式错误: {str(e)}'}), 400
-    except Exception as e:
-        return jsonify({'success': False, 'message': f'导入失败: {str(e)}'}), 500
+    except yaml.YAMLError:
+        return _internal_error_response('导入失败：无法生成模板内容', 'template import dump failed')
+
+    template = Template(
+        name=name.strip(),
+        description=description if isinstance(description, str) else '',
+        content=template_content,
+        is_default=False
+    )
+    db.session.add(template)
+    db.session.commit()
+
+    return jsonify({
+        'success': True,
+        'id': template.id,
+        'replaced_nodes': len(node_names)
+    })
 
 
 # ============ 3x-ui 后端对接 API ============
@@ -4126,7 +4861,7 @@ def xui_settings():
     if request.method == 'GET':
         return jsonify(config.to_public_dict())
 
-    data = request.get_json() or {}
+    data = _json_body()
     try:
         data.setdefault('name', config.name or '默认后端')
         _apply_xui_config_data(config, data)
@@ -4148,7 +4883,7 @@ def xui_backends():
             'backends': [backend.to_public_dict() for backend in backends]
         })
 
-    data = request.get_json() or {}
+    data = _json_body()
     backend = XuiConfig(name=(data.get('name') or '').strip() or '新后端')
     try:
         _apply_xui_config_data(backend, data)
@@ -4163,8 +4898,12 @@ def xui_backends():
 @app.route('/api/xui/backends/test-draft', methods=['POST'])
 @login_required
 def xui_backend_test_draft():
-    """测试尚未保存的 3x-ui 后端配置。"""
-    data = request.get_json() or {}
+    """测试尚未保存的 3x-ui 后端配置。
+
+    只有面板地址与已保存配置一致时才复用已保存的密码/Token；地址变化时必须在请求中重新提供，
+    防止把已保存凭据发送到任意地址。
+    """
+    data = _json_body()
     backend_id = data.get('backend_id')
     existing = None
     if backend_id:
@@ -4173,13 +4912,17 @@ def xui_backend_test_draft():
         except XuiApiError as e:
             return _xui_error_response(e)
 
+    reuse_secrets = bool(existing) and (
+        'base_url' not in data
+        or _normalize_xui_base_url(data.get('base_url')) == _normalize_xui_base_url(existing.base_url)
+    )
     backend = XuiConfig(
         name=(existing.name if existing else '测试后端'),
         base_url=(existing.base_url if existing else ''),
         auth_mode=(existing.auth_mode if existing else 'token'),
         username=(existing.username if existing else ''),
-        password=(existing.password if existing else None),
-        api_token=(existing.api_token if existing else None),
+        password=(existing.password if reuse_secrets else None),
+        api_token=(existing.api_token if reuse_secrets else None),
         verify_ssl=(existing.verify_ssl if existing else True),
         timeout=(existing.timeout if existing else 15)
     )
@@ -4197,9 +4940,14 @@ def xui_backend_test_draft():
         return jsonify({
             'success': False,
             'online': False,
-            'message': e.message,
+            'message': e.message if reuse_secrets or not existing or 'base_url' not in data
+            else f'{e.message}（面板地址已修改，请重新填写密码或 API Token）',
             'payload': e.payload
         }), 200
+    finally:
+        # 草稿对象不应被写入数据库
+        if backend in db.session:
+            db.session.expunge(backend)
 
 
 @app.route('/api/xui/backends/<int:backend_id>', methods=['GET', 'PUT', 'DELETE'])
@@ -4217,11 +4965,16 @@ def xui_backend_detail(backend_id):
     if request.method == 'DELETE':
         if UserXuiClient.query.filter_by(backend_id=backend.id).first():
             return jsonify({'success': False, 'message': '请先移除该后端关联的用户客户端'}), 409
+        deleted_id = backend.id
         db.session.delete(backend)
         db.session.commit()
+        with _xui_session_lock:
+            stale_keys = [key for key in _xui_session_cache if key[0] == deleted_id]
+        for key in stale_keys:
+            _xui_drop_cached_session(key)
         return jsonify({'success': True})
 
-    data = request.get_json() or {}
+    data = _json_body()
     try:
         _apply_xui_config_data(backend, data)
     except XuiApiError as e:
@@ -4260,7 +5013,7 @@ def xui_backend_test_connection(backend_id):
 def xui_test_connection():
     """测试 3x-ui 连接"""
     try:
-        backend_id = _get_xui_backend_id(request.get_json(silent=True) or {})
+        backend_id = _get_xui_backend_id(_json_body())
         data = _xui_request('GET', '/panel/api/server/status', config_id=backend_id)
         status = _xui_obj(data)
         return jsonify({
@@ -4330,7 +5083,7 @@ def xui_server_web_cert_files():
 def xui_server_ech_cert():
     """向 3x-ui 请求生成 ECH 证书配置。"""
     try:
-        request_data = request.get_json(silent=True) or {}
+        request_data = _json_body()
         backend_id = _get_xui_backend_id(request_data)
         sni = (request_data.get('sni') or request_data.get('serverName') or '').strip()
         if not sni:
@@ -4405,7 +5158,7 @@ def xui_server_vless_auth():
 def xui_inbounds():
     """查看或新建 3x-ui 入站节点"""
     try:
-        request_data = request.get_json(silent=True) or {}
+        request_data = _json_body()
         backend_id = _get_xui_backend_id(request_data)
         if request.method == 'GET':
             data = _xui_request('GET', '/panel/api/inbounds/list', config_id=backend_id)
@@ -4428,7 +5181,7 @@ def xui_inbounds():
 def xui_inbound_detail(inbound_id):
     """获取、修改或删除 3x-ui 入站节点"""
     try:
-        request_data = request.get_json(silent=True) or {}
+        request_data = _json_body()
         backend_id = _get_xui_backend_id(request_data)
         if request.method == 'GET':
             data = _xui_request('GET', f'/panel/api/inbounds/get/{inbound_id}', config_id=backend_id)
@@ -4436,20 +5189,18 @@ def xui_inbound_detail(inbound_id):
             return jsonify({'success': True, 'inbound': _normalize_xui_inbound(inbound)})
 
         if request.method == 'DELETE':
+            if backend_id is None:
+                raise XuiApiError('删除入站必须指定 backend_id，避免误删其他后端的同号入站', 400)
+            _require_xui_config(backend_id)
+            db.session.rollback()
             data = _xui_request('POST', f'/panel/api/inbounds/del/{inbound_id}', config_id=backend_id)
             affected_mappings = UserXuiClient.query.filter_by(
                 backend_id=backend_id,
                 inbound_id=inbound_id
             ).all()
-            affected_users = {
-                item.user_id: item.user
-                for item in affected_mappings
-                if item.user is not None
-            }
+            # 已计入账本的用户流量保留，不随入站删除清零。
             for item in affected_mappings:
                 db.session.delete(item)
-            for affected_user in affected_users.values():
-                _recalculate_user_traffic_used(affected_user)
             db.session.commit()
             return jsonify({
                 'success': True,
@@ -4472,7 +5223,7 @@ def xui_inbound_detail(inbound_id):
 def xui_clients():
     """查看或新建 3x-ui 客户端"""
     try:
-        request_data = request.get_json(silent=True) or {}
+        request_data = _json_body()
         backend_id = _get_xui_backend_id(request_data)
         if request.method == 'GET':
             inbounds_data = _xui_request('GET', '/panel/api/inbounds/options', config_id=backend_id)
@@ -4519,39 +5270,69 @@ def xui_clients():
 @app.route('/api/xui/clients/<path:email>', methods=['GET', 'PUT', 'DELETE'])
 @login_required
 def xui_client_detail(email):
-    """获取、修改或删除 3x-ui 客户端"""
+    """获取、修改或删除 3x-ui 客户端；受 ClashShare 管理的客户端同步更新本地映射。"""
     encoded_email = quote_plus(email)
 
     try:
-        request_data = request.get_json(silent=True) or {}
-        backend_id = _get_xui_backend_id(request_data)
+        request_data = _json_body() if request.method != 'GET' else {}
+        backend_id = _require_xui_config(_get_xui_backend_id(request_data)).id
         if request.method == 'GET':
             data = _xui_request('GET', f'/panel/api/clients/get/{encoded_email}', config_id=backend_id)
             return jsonify({'success': True, 'client': _xui_obj(data)})
 
+        managed = UserXuiClient.query.filter_by(backend_id=backend_id, client_email=email).first()
+        managed_id = managed.id if managed else None
+        db.session.rollback()
+
         if request.method == 'DELETE':
-            data = _xui_request('POST', f'/panel/api/clients/del/{encoded_email}', config_id=backend_id)
-            return jsonify({'success': True, 'message': _xui_message(data, '客户端已删除'), 'payload': data})
+            ok, error = _delete_remote_xui_client(backend_id, email)
+            if not ok:
+                return _xui_error_response(error)
+            deleted_mappings = 0
+            if managed_id:
+                mapping = db.session.get(UserXuiClient, managed_id)
+                if mapping is not None:
+                    db.session.delete(mapping)
+                    db.session.commit()
+                    deleted_mappings = 1
+            return jsonify({'success': True, 'message': '客户端已删除', 'deleted_mappings': deleted_mappings})
+
+        if managed_id and request_data.get('email') not in (None, '', email):
+            raise XuiApiError('该客户端由 ClashShare 用户绑定管理，不能修改 Email', 400)
 
         current_data = _xui_request('GET', f'/panel/api/clients/get/{encoded_email}', config_id=backend_id)
         current_obj = _xui_obj(current_data) or {}
         current_client = current_obj.get('client') if isinstance(current_obj, dict) else {}
-        payload = _build_client_payload(request_data, current_client)
+        payload = _build_client_payload(request_data, current_client if isinstance(current_client, dict) else {})
         response_data = _xui_request('POST', f'/panel/api/clients/update/{encoded_email}', json_body=payload, config_id=backend_id)
 
         inbound_ids = request_data.get('inbound_ids')
         if inbound_ids is not None and isinstance(current_obj, dict):
-            current_ids = set(current_obj.get('inboundIds') or [])
-            requested_ids = set(int(inbound_id) for inbound_id in inbound_ids)
-            attach_ids = list(requested_ids - current_ids)
-            detach_ids = list(current_ids - requested_ids)
+            current_ids = set(_coerce_int_list(current_obj.get('inboundIds') or []))
+            requested_ids = set(_coerce_int_list(inbound_ids))
+            attach_ids = sorted(requested_ids - current_ids)
+            detach_ids = sorted(current_ids - requested_ids)
             if attach_ids:
                 _xui_request('POST', f'/panel/api/clients/{encoded_email}/attach', json_body={'inboundIds': attach_ids}, config_id=backend_id)
             if detach_ids:
                 _xui_request('POST', f'/panel/api/clients/{encoded_email}/detach', json_body={'inboundIds': detach_ids}, config_id=backend_id)
 
+        if managed_id:
+            mapping = db.session.get(UserXuiClient, managed_id)
+            if mapping is not None:
+                _cache_user_xui_mapping(mapping, client=_normalize_xui_client({
+                    **payload, 'traffic': {'up': mapping.last_seen_up or 0, 'down': mapping.last_seen_down or 0}
+                }))
+                # 管理员直接在通用客户端页修改即视为最新期望状态。
+                mapping.desired_enabled = None
+                if inbound_ids is not None and mapping.inbound_id not in set(_coerce_int_list(inbound_ids)):
+                    mapping.enabled = False
+                    mapping.last_error = '客户端已从此入站移除'
+                db.session.commit()
+
         return jsonify({'success': True, 'message': _xui_message(response_data, '客户端已更新'), 'payload': response_data})
     except XuiApiError as e:
+        db.session.rollback()
         return _xui_error_response(e)
 
 
@@ -4575,37 +5356,36 @@ def get_stats():
 @login_required
 def get_admin_profile():
     """获取管理员信息"""
-    admin = Admin.query.get(session['admin_id'])
+    admin = _current_admin()
     return jsonify({
         'username': admin.username,
-        'created_at': admin.created_at.strftime('%Y-%m-%d %H:%M:%S')
+        'created_at': admin.created_at.strftime('%Y-%m-%d %H:%M:%S') if admin.created_at else None
     })
 
 
 @app.route('/api/admin/change-password', methods=['POST'])
 @login_required
 def change_admin_password():
-    """修改管理员密码"""
-    data = request.get_json()
+    """修改管理员密码（其他已登录会话随之失效，当前会话保持登录）"""
+    data = _json_body()
     current_password = data.get('current_password')
     new_password = data.get('new_password')
-    
-    if not current_password or not new_password:
+
+    if not isinstance(current_password, str) or not isinstance(new_password, str) \
+            or not current_password or not new_password:
         return jsonify({'success': False, 'message': '请填写完整信息'}), 400
-    
+
     if len(new_password) < 6:
         return jsonify({'success': False, 'message': '新密码至少需要6位'}), 400
-    
-    admin = Admin.query.get(session['admin_id'])
-    
-    # 验证当前密码
+
+    admin = _current_admin()
     if not admin.check_password(current_password):
         return jsonify({'success': False, 'message': '当前密码错误'}), 401
-    
-    # 设置新密码
+
     admin.set_password(new_password)
     db.session.commit()
-    
+    session['auth_ver'] = _admin_auth_version(admin)
+
     return jsonify({'success': True, 'message': '密码修改成功'})
 
 
@@ -4613,238 +5393,354 @@ def change_admin_password():
 @login_required
 def change_admin_username():
     """修改管理员用户名"""
-    data = request.get_json()
+    data = _json_body()
     new_username = data.get('new_username')
     password = data.get('password')
-    
-    if not new_username or not password:
+
+    if not isinstance(new_username, str) or not isinstance(password, str) or not new_username or not password:
         return jsonify({'success': False, 'message': '请填写完整信息'}), 400
-    
+
+    new_username = new_username.strip()
     if len(new_username) < 3:
         return jsonify({'success': False, 'message': '用户名至少需要3位'}), 400
-    
-    admin = Admin.query.get(session['admin_id'])
-    
-    # 验证密码
+
+    admin = _current_admin()
     if not admin.check_password(password):
         return jsonify({'success': False, 'message': '密码错误'}), 401
-    
-    # 检查用户名是否已存在
+
     existing = Admin.query.filter(Admin.username == new_username, Admin.id != admin.id).first()
     if existing:
         return jsonify({'success': False, 'message': '用户名已存在'}), 400
-    
-    # 修改用户名
+
     admin.username = new_username
     session['username'] = new_username
     db.session.commit()
-    
+
     return jsonify({'success': True, 'message': '用户名修改成功'})
 
 
-# ============ 初始化数据库 ============
+# ============ 数据库版本化迁移 ============
+#
+# schema_version 表记录已应用的迁移版本。每个迁移函数在独立的 BEGIN IMMEDIATE 事务里执行，
+# 且写成幂等形式（先检查列/表再变更），所以“无版本表的旧库”可以安全地从检测出的基线版本继续。
+# 有待执行迁移时，先用 SQLite 在线备份 API 备份到 instance/backups/，再变更结构。
 
-def _ensure_xui_config_schema():
+SCHEMA_VERSION_TABLE = 'schema_version'
+MIGRATION_BACKUP_KEEP = 10
+
+
+def _table_exists(conn, table):
+    return conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).first() is not None
+
+
+def _table_columns(conn, table):
+    return {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})')}
+
+
+def _migrate_xui_config_columns(conn):
     """为旧数据库补齐多 3x-ui 后端所需字段。"""
-    with db.engine.begin() as conn:
-        rows = conn.exec_driver_sql("PRAGMA table_info(xui_configs)").fetchall()
-        if not rows:
-            return
+    columns = _table_columns(conn, 'xui_configs')
+    if not columns:
+        return
+    if 'name' not in columns:
+        conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN name VARCHAR(120)")
+    if 'created_at' not in columns:
+        conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN created_at DATETIME")
+    if 'public_host' not in columns:
+        conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN public_host VARCHAR(255)")
 
-        columns = {row[1] for row in rows}
-        if 'name' not in columns:
-            conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN name VARCHAR(120)")
-        if 'created_at' not in columns:
-            conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN created_at DATETIME")
-        if 'public_host' not in columns:
-            conn.exec_driver_sql("ALTER TABLE xui_configs ADD COLUMN public_host VARCHAR(255)")
-
-        conn.exec_driver_sql(
-            "UPDATE xui_configs "
-            "SET name = '默认后端 ' || id "
-            "WHERE name IS NULL OR name = ''"
-        )
-        conn.exec_driver_sql(
-            "UPDATE xui_configs "
-            "SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) "
-            "WHERE created_at IS NULL"
-        )
-        conn.exec_driver_sql(
-            "UPDATE xui_configs "
-            "SET public_host = replace(replace(replace(base_url, 'https://', ''), 'http://', ''), '/panel', '') "
-            "WHERE (public_host IS NULL OR public_host = '') AND base_url IS NOT NULL AND base_url != ''"
-        )
+    conn.exec_driver_sql(
+        "UPDATE xui_configs SET name = '默认后端 ' || id WHERE name IS NULL OR name = ''"
+    )
+    conn.exec_driver_sql(
+        "UPDATE xui_configs SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) WHERE created_at IS NULL"
+    )
+    conn.exec_driver_sql(
+        "UPDATE xui_configs "
+        "SET public_host = replace(replace(replace(base_url, 'https://', ''), 'http://', ''), '/panel', '') "
+        "WHERE (public_host IS NULL OR public_host = '') AND base_url IS NOT NULL AND base_url != ''"
+    )
 
 
-def _ensure_user_limit_schema():
+def _migrate_user_limit_columns(conn):
     """为旧数据库补齐用户额度与用户直接节点分配字段。"""
-    with db.engine.begin() as conn:
-        user_rows = conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()
-        if user_rows:
-            user_columns = {row[1] for row in user_rows}
-            if 'traffic_limit' not in user_columns:
-                conn.exec_driver_sql("ALTER TABLE users ADD COLUMN traffic_limit BIGINT DEFAULT 0")
-            if 'traffic_used' not in user_columns:
-                conn.exec_driver_sql("ALTER TABLE users ADD COLUMN traffic_used BIGINT DEFAULT 0")
+    user_columns = _table_columns(conn, 'users')
+    if user_columns:
+        if 'traffic_limit' not in user_columns:
+            conn.exec_driver_sql("ALTER TABLE users ADD COLUMN traffic_limit BIGINT DEFAULT 0")
+        if 'traffic_used' not in user_columns:
+            conn.exec_driver_sql("ALTER TABLE users ADD COLUMN traffic_used BIGINT DEFAULT 0")
 
-        conn.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS user_nodes (
-                user_id INTEGER NOT NULL,
-                node_id INTEGER NOT NULL,
-                traffic_limit BIGINT DEFAULT 0,
-                traffic_used BIGINT DEFAULT 0,
-                expiry_time BIGINT DEFAULT 0,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (user_id, node_id),
-                FOREIGN KEY(user_id) REFERENCES users (id),
-                FOREIGN KEY(node_id) REFERENCES nodes (id)
+    node_columns = _table_columns(conn, 'user_nodes')
+    for column_name, ddl in {
+        'traffic_limit': 'ALTER TABLE user_nodes ADD COLUMN traffic_limit BIGINT DEFAULT 0',
+        'traffic_used': 'ALTER TABLE user_nodes ADD COLUMN traffic_used BIGINT DEFAULT 0',
+        'expiry_time': 'ALTER TABLE user_nodes ADD COLUMN expiry_time BIGINT DEFAULT 0',
+        'created_at': 'ALTER TABLE user_nodes ADD COLUMN created_at DATETIME',
+        'updated_at': 'ALTER TABLE user_nodes ADD COLUMN updated_at DATETIME',
+    }.items():
+        if column_name not in node_columns:
+            conn.exec_driver_sql(ddl)
+
+
+def _migrate_user_xui_client_columns(conn):
+    """补齐用户与 3x-ui 客户端映射表的历史字段。"""
+    columns = _table_columns(conn, 'user_xui_clients')
+    for column_name, ddl in {
+        'desired_enabled': 'ALTER TABLE user_xui_clients ADD COLUMN desired_enabled BOOLEAN',
+        'inbound_name': 'ALTER TABLE user_xui_clients ADD COLUMN inbound_name VARCHAR(255)',
+        'inbound_protocol': 'ALTER TABLE user_xui_clients ADD COLUMN inbound_protocol VARCHAR(40)',
+        'sub_id': 'ALTER TABLE user_xui_clients ADD COLUMN sub_id VARCHAR(255)',
+        'display_name': 'ALTER TABLE user_xui_clients ADD COLUMN display_name VARCHAR(255)',
+        'comment': 'ALTER TABLE user_xui_clients ADD COLUMN comment TEXT',
+        'flow': 'ALTER TABLE user_xui_clients ADD COLUMN flow VARCHAR(80)',
+        'limit_ip': 'ALTER TABLE user_xui_clients ADD COLUMN limit_ip INTEGER DEFAULT 0',
+        'enabled': 'ALTER TABLE user_xui_clients ADD COLUMN enabled BOOLEAN DEFAULT 1',
+        'online': 'ALTER TABLE user_xui_clients ADD COLUMN online BOOLEAN DEFAULT 0',
+        'traffic_up': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_up BIGINT DEFAULT 0',
+        'traffic_down': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_down BIGINT DEFAULT 0',
+        'traffic_used': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_used BIGINT DEFAULT 0',
+        'traffic_limit': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_limit BIGINT DEFAULT 0',
+        'expiry_time': 'ALTER TABLE user_xui_clients ADD COLUMN expiry_time BIGINT DEFAULT 0',
+        'subscription_host': "ALTER TABLE user_xui_clients ADD COLUMN subscription_host VARCHAR(255) DEFAULT ''",
+        'subscription_port': 'ALTER TABLE user_xui_clients ADD COLUMN subscription_port INTEGER DEFAULT 0',
+        'raw_client': 'ALTER TABLE user_xui_clients ADD COLUMN raw_client TEXT',
+        'raw_inbound': 'ALTER TABLE user_xui_clients ADD COLUMN raw_inbound TEXT',
+        'last_sync_at': 'ALTER TABLE user_xui_clients ADD COLUMN last_sync_at DATETIME',
+        'last_error': 'ALTER TABLE user_xui_clients ADD COLUMN last_error TEXT',
+        'created_at': 'ALTER TABLE user_xui_clients ADD COLUMN created_at DATETIME',
+        'updated_at': 'ALTER TABLE user_xui_clients ADD COLUMN updated_at DATETIME',
+    }.items():
+        if column_name not in columns:
+            conn.exec_driver_sql(ddl)
+
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_xui_client_backend_email "
+        "ON user_xui_clients (backend_id, client_email)"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_user_xui_client_user_id ON user_xui_clients (user_id)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_user_xui_client_backend_id ON user_xui_clients (backend_id)")
+
+
+def _migrate_subscription_columns(conn):
+    for table in ('users', 'subscriptions'):
+        columns = _table_columns(conn, table)
+        if table == 'users' and 'password_hash' in columns:
+            # 旧版用户表带 NOT NULL 的 password_hash，会阻止新建用户。
+            # 迁移前已完成整库备份（instance/backups/），这里才删除该列。
+            conn.exec_driver_sql('ALTER TABLE users DROP COLUMN password_hash')
+        if table == 'users' and 'remark' not in columns:
+            conn.exec_driver_sql('ALTER TABLE users ADD COLUMN remark VARCHAR(255)')
+        if 'template_id' not in columns:
+            conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN template_id INTEGER REFERENCES templates(id)')
+        if 'custom_slug' not in columns:
+            conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN custom_slug VARCHAR(100)')
+            conn.exec_driver_sql(f'CREATE UNIQUE INDEX IF NOT EXISTS ix_{table}_custom_slug ON {table}(custom_slug)')
+        if 'legacy_slug_enabled' not in columns:
+            conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN legacy_slug_enabled BOOLEAN NOT NULL DEFAULT 0')
+            conn.exec_driver_sql(
+                f"UPDATE {table} SET legacy_slug_enabled = 1 WHERE custom_slug IS NOT NULL AND custom_slug <> ''"
             )
-            """
-        )
-        node_rows = conn.exec_driver_sql("PRAGMA table_info(user_nodes)").fetchall()
-        node_columns = {row[1] for row in node_rows}
-        for column_name, ddl in {
-            'traffic_limit': 'ALTER TABLE user_nodes ADD COLUMN traffic_limit BIGINT DEFAULT 0',
-            'traffic_used': 'ALTER TABLE user_nodes ADD COLUMN traffic_used BIGINT DEFAULT 0',
-            'expiry_time': 'ALTER TABLE user_nodes ADD COLUMN expiry_time BIGINT DEFAULT 0',
-            'created_at': 'ALTER TABLE user_nodes ADD COLUMN created_at DATETIME',
-            'updated_at': 'ALTER TABLE user_nodes ADD COLUMN updated_at DATETIME',
-        }.items():
-            if column_name not in node_columns:
-                conn.exec_driver_sql(ddl)
+    conn.exec_driver_sql(
+        'UPDATE nodes SET subscription_id = NULL WHERE subscription_id IS NOT NULL '
+        'AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE subscriptions.id = nodes.subscription_id)'
+    )
 
 
-def _ensure_user_xui_client_schema():
-    """Ensure user-to-3x-ui client mappings exist on upgraded databases."""
-    with db.engine.begin() as conn:
-        conn.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS user_xui_clients (
-                id INTEGER NOT NULL PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                backend_id INTEGER NOT NULL,
-                inbound_id INTEGER NOT NULL,
-                inbound_name VARCHAR(255),
-                inbound_protocol VARCHAR(40),
-                client_email VARCHAR(255) NOT NULL,
-                sub_id VARCHAR(255),
-                display_name VARCHAR(255),
-                comment TEXT,
-                flow VARCHAR(80),
-                limit_ip INTEGER DEFAULT 0,
-                enabled BOOLEAN DEFAULT 1,
-                online BOOLEAN DEFAULT 0,
-                traffic_up BIGINT DEFAULT 0,
-                traffic_down BIGINT DEFAULT 0,
-                traffic_used BIGINT DEFAULT 0,
-                traffic_limit BIGINT DEFAULT 0,
-                expiry_time BIGINT DEFAULT 0,
-                subscription_host VARCHAR(255) DEFAULT '',
-                subscription_port INTEGER DEFAULT 0,
-                raw_client TEXT,
-                raw_inbound TEXT,
-                last_sync_at DATETIME,
-                last_error TEXT,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users (id),
-                FOREIGN KEY(backend_id) REFERENCES xui_configs (id)
-            )
-            """
-        )
-        rows = conn.exec_driver_sql("PRAGMA table_info(user_xui_clients)").fetchall()
-        columns = {row[1] for row in rows}
-        for column_name, ddl in {
-            'desired_enabled': 'ALTER TABLE user_xui_clients ADD COLUMN desired_enabled BOOLEAN',
-            'inbound_name': 'ALTER TABLE user_xui_clients ADD COLUMN inbound_name VARCHAR(255)',
-            'inbound_protocol': 'ALTER TABLE user_xui_clients ADD COLUMN inbound_protocol VARCHAR(40)',
-            'sub_id': 'ALTER TABLE user_xui_clients ADD COLUMN sub_id VARCHAR(255)',
-            'display_name': 'ALTER TABLE user_xui_clients ADD COLUMN display_name VARCHAR(255)',
-            'comment': 'ALTER TABLE user_xui_clients ADD COLUMN comment TEXT',
-            'flow': 'ALTER TABLE user_xui_clients ADD COLUMN flow VARCHAR(80)',
-            'limit_ip': 'ALTER TABLE user_xui_clients ADD COLUMN limit_ip INTEGER DEFAULT 0',
-            'enabled': 'ALTER TABLE user_xui_clients ADD COLUMN enabled BOOLEAN DEFAULT 1',
-            'online': 'ALTER TABLE user_xui_clients ADD COLUMN online BOOLEAN DEFAULT 0',
-            'traffic_up': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_up BIGINT DEFAULT 0',
-            'traffic_down': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_down BIGINT DEFAULT 0',
-            'traffic_used': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_used BIGINT DEFAULT 0',
-            'traffic_limit': 'ALTER TABLE user_xui_clients ADD COLUMN traffic_limit BIGINT DEFAULT 0',
-            'expiry_time': 'ALTER TABLE user_xui_clients ADD COLUMN expiry_time BIGINT DEFAULT 0',
-            'subscription_host': "ALTER TABLE user_xui_clients ADD COLUMN subscription_host VARCHAR(255) DEFAULT ''",
-            'subscription_port': 'ALTER TABLE user_xui_clients ADD COLUMN subscription_port INTEGER DEFAULT 0',
-            'raw_client': 'ALTER TABLE user_xui_clients ADD COLUMN raw_client TEXT',
-            'raw_inbound': 'ALTER TABLE user_xui_clients ADD COLUMN raw_inbound TEXT',
-            'last_sync_at': 'ALTER TABLE user_xui_clients ADD COLUMN last_sync_at DATETIME',
-            'last_error': 'ALTER TABLE user_xui_clients ADD COLUMN last_error TEXT',
-            'created_at': 'ALTER TABLE user_xui_clients ADD COLUMN created_at DATETIME',
-            'updated_at': 'ALTER TABLE user_xui_clients ADD COLUMN updated_at DATETIME',
-        }.items():
-            if column_name not in columns:
-                conn.exec_driver_sql(ddl)
-
-        conn.exec_driver_sql(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_xui_client_backend_email "
-            "ON user_xui_clients (backend_id, client_email)"
-        )
-        conn.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_user_xui_client_user_id "
-            "ON user_xui_clients (user_id)"
-        )
-        conn.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_user_xui_client_backend_id "
-            "ON user_xui_clients (backend_id)"
-        )
+def _migration_1_baseline(conn):
+    """基线：把历史上每次启动都会执行的 _ensure_* 补列逻辑固化为版本 1。"""
+    db.metadata.create_all(bind=conn)
+    _migrate_subscription_columns(conn)
+    _migrate_xui_config_columns(conn)
+    _migrate_user_limit_columns(conn)
+    _migrate_user_xui_client_columns(conn)
 
 
-def _ensure_subscription_schema():
-    with db.engine.begin() as conn:
-        conn.exec_driver_sql('BEGIN IMMEDIATE')
-        for table in ('users', 'subscriptions'):
-            columns = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({table})')}
-            if table == 'users' and 'password_hash' in columns:
-                conn.exec_driver_sql('ALTER TABLE users DROP COLUMN password_hash')
-            if table == 'users' and 'remark' not in columns:
-                conn.exec_driver_sql('ALTER TABLE users ADD COLUMN remark VARCHAR(255)')
-            if 'template_id' not in columns:
-                conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN template_id INTEGER REFERENCES templates(id)')
-            if 'custom_slug' not in columns:
-                conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN custom_slug VARCHAR(100)')
-                conn.exec_driver_sql(f'CREATE UNIQUE INDEX IF NOT EXISTS ix_{table}_custom_slug ON {table}(custom_slug)')
-            if 'legacy_slug_enabled' not in columns:
-                conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN legacy_slug_enabled BOOLEAN NOT NULL DEFAULT 0')
-                conn.exec_driver_sql(f"UPDATE {table} SET legacy_slug_enabled = 1 WHERE custom_slug IS NOT NULL AND custom_slug <> ''")
-        conn.exec_driver_sql(
-            'UPDATE nodes SET subscription_id = NULL WHERE subscription_id IS NOT NULL '
-            'AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE subscriptions.id = nodes.subscription_id)'
-        )
+def _migration_2_subscription_enabled_and_ledger(conn):
+    """订阅分组启停开关 + 3x-ui 流量账本基线。"""
+    if 'enabled' not in _table_columns(conn, 'subscriptions'):
+        conn.exec_driver_sql('ALTER TABLE subscriptions ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1')
+
+    columns = _table_columns(conn, 'user_xui_clients')
+    if 'last_seen_up' not in columns:
+        conn.exec_driver_sql('ALTER TABLE user_xui_clients ADD COLUMN last_seen_up BIGINT DEFAULT 0')
+        # 以当前远端计数作为账本基线：users.traffic_used 已包含这些流量，不能重复计入。
+        conn.exec_driver_sql('UPDATE user_xui_clients SET last_seen_up = COALESCE(traffic_up, 0)')
+    if 'last_seen_down' not in columns:
+        conn.exec_driver_sql('ALTER TABLE user_xui_clients ADD COLUMN last_seen_down BIGINT DEFAULT 0')
+        conn.exec_driver_sql('UPDATE user_xui_clients SET last_seen_down = COALESCE(traffic_down, 0)')
 
 
-def init_db():
-    """初始化数据库"""
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with app.app_context():
+def _migration_3_slim_raw_inbound(conn):
+    """raw_inbound 缓存只保留本映射自己的客户端，去掉同入站其他客户端的凭据和统计。"""
+    rows = conn.exec_driver_sql(
+        'SELECT id, client_email, raw_inbound FROM user_xui_clients WHERE raw_inbound IS NOT NULL'
+    ).fetchall()
+    for mapping_id, email, raw_inbound in rows:
+        parsed = _safe_json_loads(raw_inbound, {})
+        if not parsed:
+            continue
+        slim = _json_dump(_slim_inbound_for_cache(parsed, email))
+        if slim != raw_inbound:
+            conn.exec_driver_sql('UPDATE user_xui_clients SET raw_inbound = ? WHERE id = ?', (slim, mapping_id))
+
+
+MIGRATIONS = (
+    (1, 'baseline schema', _migration_1_baseline),
+    (2, 'subscription enabled flag and traffic ledger', _migration_2_subscription_enabled_and_ledger),
+    (3, 'slim cached raw_inbound', _migration_3_slim_raw_inbound),
+)
+LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+class SchemaOutdatedError(RuntimeError):
+    pass
+
+
+def _detect_legacy_schema_version(conn):
+    """无 schema_version 表的旧库：根据现有结构判断已经处于哪个版本。"""
+    if not _table_exists(conn, 'users'):
+        return 0
+    users = _table_columns(conn, 'users')
+    subscriptions = _table_columns(conn, 'subscriptions')
+    xui_clients = _table_columns(conn, 'user_xui_clients')
+    xui_configs = _table_columns(conn, 'xui_configs')
+    baseline = (
+        'password_hash' not in users
+        and {'remark', 'template_id', 'custom_slug', 'legacy_slug_enabled', 'traffic_limit', 'traffic_used'} <= users
+        and {'template_id', 'custom_slug', 'legacy_slug_enabled'} <= subscriptions
+        and _table_exists(conn, 'user_nodes')
+        and {'desired_enabled', 'subscription_host', 'subscription_port', 'raw_inbound'} <= xui_clients
+        and {'name', 'created_at', 'public_host'} <= xui_configs
+    )
+    if not baseline:
+        return 0
+    if 'enabled' in subscriptions and {'last_seen_up', 'last_seen_down'} <= xui_clients:
+        return 2
+    return 1
+
+
+def _read_schema_version(conn):
+    if not _table_exists(conn, SCHEMA_VERSION_TABLE):
+        return None
+    return conn.exec_driver_sql(f'SELECT MAX(version) FROM {SCHEMA_VERSION_TABLE}').scalar()
+
+
+def _ensure_schema_version_table(conn):
+    conn.exec_driver_sql(
+        f'CREATE TABLE IF NOT EXISTS {SCHEMA_VERSION_TABLE} ('
+        'version INTEGER NOT NULL PRIMARY KEY, '
+        'name VARCHAR(200) NOT NULL, '
+        'applied_at DATETIME NOT NULL)'
+    )
+
+
+def _record_schema_version(conn, version, name):
+    conn.exec_driver_sql(
+        f'INSERT OR REPLACE INTO {SCHEMA_VERSION_TABLE} (version, name, applied_at) VALUES (?, ?, ?)',
+        (version, name, datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'))
+    )
+
+
+def get_schema_version():
+    """返回数据库记录的 schema 版本；无版本表时返回 None。需要在 app context 中调用。"""
+    with db.engine.connect() as conn:
+        return _read_schema_version(conn)
+
+
+def _database_file_path():
+    database = db.engine.url.database
+    if not database or database == ':memory:' or database.startswith('file::memory'):
+        return None
+    path = Path(database)
+    return path if path.is_file() else None
+
+
+def _migration_backup_dir():
+    return INSTANCE_DIR / 'backups'
+
+
+def _backup_before_migration(from_version):
+    source = _database_file_path()
+    if source is None:
+        return None
+    backup_dir = _migration_backup_dir()
+    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.utcnow().strftime('%Y%m%dT%H%M%S%fZ')
+    destination = backup_dir / f'clash_manager-{stamp}-v{from_version}.db'
+    backup_database(destination, source=source)
+    backups = sorted(backup_dir.glob('clash_manager-*-v*.db'))
+    for stale in backups[:-MIGRATION_BACKUP_KEEP]:
         try:
-            db.create_all()
-            _ensure_subscription_schema()
-            _ensure_xui_config_schema()
-            _ensure_user_limit_schema()
-            _ensure_user_xui_client_schema()
-            _persist_chain_links()
-            db.session.commit()
-            with db.engine.connect() as conn:
-                for table in db.metadata.tables.values():
-                    conn.execute(table.select().limit(0))
-                if conn.exec_driver_sql('PRAGMA foreign_key_check').first():
-                    raise RuntimeError('数据库仍存在外键错误，请从备份核对后再启动')
-            
-            if not Admin.query.first():
-                app.logger.warning('管理员尚未初始化，请运行 python app.py admin-reset')
+            stale.unlink()
+        except OSError:
+            app.logger.warning('无法删除旧迁移备份: %s', stale)
+    return destination
 
-            # 创建默认模板（如果不存在）
-            if not Template.query.first():
-                default_template_content = """# Clash Meta 配置模板
+
+def run_migrations(backup=True):
+    """执行全部待处理迁移。需要在 app context 中调用。返回执行摘要。"""
+    engine = db.engine
+    with engine.connect() as conn:
+        has_tables = any(_table_exists(conn, table) for table in db.metadata.tables)
+        recorded = _read_schema_version(conn)
+        detected = _detect_legacy_schema_version(conn) if recorded is None and has_tables else None
+
+    result = {'from_version': recorded, 'to_version': recorded, 'applied': [], 'backup': None}
+
+    if not has_tables:
+        with engine.begin() as conn:
+            db.metadata.create_all(bind=conn)
+            _ensure_schema_version_table(conn)
+            _record_schema_version(conn, LATEST_SCHEMA_VERSION, 'fresh install')
+        result.update(from_version=0, to_version=LATEST_SCHEMA_VERSION, fresh=True)
+        app.logger.info('全新数据库已按 schema v%s 初始化', LATEST_SCHEMA_VERSION)
+        return result
+
+    current = recorded if recorded is not None else detected
+    if recorded is None:
+        with engine.begin() as conn:
+            _ensure_schema_version_table(conn)
+            if current:
+                _record_schema_version(conn, current, 'detected legacy baseline')
+        app.logger.info('检测到无版本记录的旧数据库，按结构判定为 schema v%s', current)
+    result['from_version'] = current
+
+    pending = [migration for migration in MIGRATIONS if migration[0] > current]
+    if not pending:
+        result['to_version'] = current
+        return result
+
+    if backup:
+        result['backup'] = str(_backup_before_migration(current) or '') or None
+        if result['backup']:
+            app.logger.warning('迁移前数据库已备份到 %s', result['backup'])
+
+    for version, name, migrate in pending:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+            migrate(conn)
+            _record_schema_version(conn, version, name)
+        result['applied'].append(version)
+        result['to_version'] = version
+        app.logger.warning('数据库迁移完成: v%s %s', version, name)
+    return result
+
+
+def require_current_schema():
+    """sync-xui 等后台命令使用：数据库落后时给出明确提示而不是 OperationalError。"""
+    version = get_schema_version()
+    if version is None or version < LATEST_SCHEMA_VERSION:
+        raise SchemaOutdatedError(
+            f'数据库结构版本为 v{version if version is not None else "未知"}，'
+            f'当前程序需要 v{LATEST_SCHEMA_VERSION}；请先运行 `python app.py migrate`（或重启服务自动迁移）。'
+        )
+    return version
+
+
+DEFAULT_TEMPLATE_CONTENT = """# Clash Meta 配置模板
 # 使用 PROXY_NODES 占位符代表所有节点
 
 mixed-port: 7890
@@ -4954,19 +5850,38 @@ rules:
   # 最终规则
   - MATCH,🐟 漏网之鱼
 """
-                
-                default_template = Template(
+
+
+def init_db(backup=True):
+    """执行迁移并补齐默认数据。"""
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with app.app_context():
+        result = run_migrations(backup=backup)
+        try:
+            _persist_chain_links()
+            db.session.commit()
+            with db.engine.connect() as conn:
+                for table in db.metadata.tables.values():
+                    conn.execute(table.select().limit(0))
+                if conn.exec_driver_sql('PRAGMA foreign_key_check').first():
+                    raise RuntimeError('数据库仍存在外键错误，请从备份核对后再启动')
+
+            if not Admin.query.first():
+                app.logger.warning('管理员尚未初始化，请运行 python app.py admin-reset')
+
+            if not Template.query.first():
+                db.session.add(Template(
                     name='默认模板',
                     description='简单分流模板：国内直连，国外代理，包含流媒体和广告拦截',
-                    content=default_template_content,
+                    content=DEFAULT_TEMPLATE_CONTENT,
                     is_default=True
-                )
-                db.session.add(default_template)
+                ))
                 db.session.commit()
-                print("✅ 默认配置模板已创建")
+                app.logger.info('默认配置模板已创建')
         except Exception:
             db.session.rollback()
             raise
+    return result
 
 
 def reset_admin():
@@ -4984,27 +5899,141 @@ def reset_admin():
             admin = Admin(username=username)
             db.session.add(admin)
         admin.username = username
-        admin.set_password(password)
+        admin.set_password(password)  # password_hash 变化 => 旧会话的 auth_ver 失效
         db.session.commit()
-        print('管理员凭证已保存')
+        print('管理员凭证已保存，所有已登录会话需要重新登录')
+
+
+# ============ 后台 3x-ui 同步 ============
+
+SYNC_LOCK_PATH = INSTANCE_DIR / 'sync.lock'
+_sync_worker_stop = threading.Event()
+
+
+@contextmanager
+def _exclusive_sync_lock(lock_path=None):
+    """跨进程互斥：服务内同步线程与手动 sync-xui 命令同一时刻只运行一个。"""
+    if fcntl is None:
+        yield True
+        return
+    lock_path = Path(lock_path or SYNC_LOCK_PATH)
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def run_xui_sync_once(lock_path=None):
+    """执行一轮 3x-ui 同步。拿不到锁时返回 None（另一个同步正在运行）。"""
+    with _exclusive_sync_lock(lock_path) as acquired:
+        if not acquired:
+            app.logger.info('另一个 3x-ui 同步任务正在运行，跳过本轮')
+            return None
+        with app.app_context():
+            try:
+                return _refresh_managed_clients()
+            finally:
+                db.session.remove()
+
+
+def _sync_interval_seconds():
+    try:
+        interval = int(os.environ.get('CLASHSHARE_SYNC_INTERVAL', '120'))
+    except ValueError:
+        interval = 120
+    return max(30, interval)
+
+
+def start_sync_worker(interval=None, initial_delay=5):
+    interval = max(30, int(interval or _sync_interval_seconds()))
+
+    def loop():
+        delay = initial_delay
+        while not _sync_worker_stop.wait(delay):
+            delay = interval
+            try:
+                summary = run_xui_sync_once()
+                if summary and summary.get('errors'):
+                    app.logger.warning('3x-ui 同步完成但有错误: %s', summary)
+            except Exception:
+                app.logger.exception('3x-ui 后台同步失败')
+
+    worker = threading.Thread(target=loop, name='clashshare-xui-sync', daemon=True)
+    worker.start()
+    app.logger.info('3x-ui 后台同步线程已启动，间隔 %s 秒', interval)
+    return worker
+
+
+# ============ 命令行入口 ============
+
+def _configure_cli_logging():
+    from flask.logging import default_handler
+
+    app.logger.removeHandler(default_handler)  # 统一走根 logger，避免日志重复输出
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    app.logger.setLevel(logging.INFO)
+
+
+def serve_main():
+    if not os.environ.get('SECRET_KEY'):
+        raise SystemExit('拒绝启动：未设置 SECRET_KEY 环境变量（用于签名登录会话）。'
+                         '请在服务环境文件中配置一个随机值，例如 python3 -c "import secrets; print(secrets.token_hex(32))"')
+    if not app.config.get('SESSION_COOKIE_SECURE'):
+        app.logger.warning('CLASHSHARE_SECURE_COOKIE 未开启：登录 Cookie 可在 HTTP 明文中传输，'
+                           '通过 HTTPS 反向代理访问时请设置 CLASHSHARE_SECURE_COOKIE=1')
+    init_db()
+    start_sync_worker()
+
+    from waitress import serve
+
+    serve(app, host=os.environ.get('CLASHSHARE_BIND', '127.0.0.1'),
+          port=int(os.environ.get('PORT', 5000)))
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description='ClashShare 管理服务')
+    parser.add_argument('command', choices=('serve', 'init-db', 'migrate', 'admin-reset', 'sync-xui'),
+                        nargs='?', default='serve')
+    args = parser.parse_args(argv)
+    _configure_cli_logging()
+
+    if args.command == 'admin-reset':
+        reset_admin()
+        return 0
+    if args.command == 'sync-xui':
+        with app.app_context():
+            try:
+                require_current_schema()
+            except SchemaOutdatedError as error:
+                print(f'错误：{error}', file=sys.stderr)
+                return 3
+        summary = run_xui_sync_once()
+        if summary is None:
+            print('另一个同步任务正在运行，本次跳过')
+            return 0
+        print(json.dumps(summary, ensure_ascii=False))
+        return 1 if summary.get('errors') else 0
+    if args.command in ('init-db', 'migrate'):
+        result = init_db()
+        print(f"数据库 schema: v{result.get('from_version')} -> v{result.get('to_version')}"
+              f"，已执行迁移: {result.get('applied') or '无'}"
+              + (f"，备份: {result['backup']}" if result.get('backup') else ''))
+        return 0
+    serve_main()
+    return 0
 
 
 if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=('serve', 'init-db', 'admin-reset', 'sync-xui'),
-                        nargs='?', default='serve')
-    args = parser.parse_args()
-    if args.command == 'admin-reset':
-        reset_admin()
-    elif args.command == 'sync-xui':
-        with app.app_context():
-            _refresh_managed_clients()
-    else:
-        init_db()
-        if args.command == 'serve':
-            from waitress import serve
-
-            serve(app, host=os.environ.get('CLASHSHARE_BIND', '127.0.0.1'),
-                  port=int(os.environ.get('PORT', 5000)))
+    sys.exit(main())
