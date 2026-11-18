@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from app import db
 from models import Node, Subscription, User
-from test_support import isolated_app
+from test_support import isolated_app, login
 
 
 class SubscriptionCredentialTests(unittest.TestCase):
@@ -23,8 +23,7 @@ class SubscriptionCredentialTests(unittest.TestCase):
             user_id, group_id = user.id, group.id
 
         with app.test_client() as client, patch('app._xui_request', side_effect=AssertionError):
-            with client.session_transaction() as session:
-                session['admin_id'] = 1
+            login(client)
             for kind, resource, entity_id in (('user', 'users', user_id),
                                               ('subscription', 'subscriptions', group_id)):
                 stem = 'user' if kind == 'user' else 'group'
@@ -56,8 +55,7 @@ class SubscriptionCredentialTests(unittest.TestCase):
             user_id = user.id
 
         with app.test_client() as client:
-            with client.session_transaction() as session:
-                session['admin_id'] = 1
+            login(client)
             api = f'/api/users/{user_id}'
             root = '/sub/user/'
             self.assertEqual(client.get(root + 'old-alias').status_code, 404)

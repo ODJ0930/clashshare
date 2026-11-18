@@ -7,7 +7,7 @@ from unittest.mock import patch
 import yaml
 
 from app import db, _subscription_cache
-from test_support import isolated_app
+from test_support import isolated_app, login
 from models import Node, Subscription, User, UserXuiClient, XuiConfig
 
 
@@ -127,12 +127,11 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertFalse(data['include_inbounds'])
 
     def login(self, client):
-        with client.session_transaction() as session:
-            session['admin_id'] = 1
+        login(client)
 
     def attach_subscription_nodes(self, configs):
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             subscription = Subscription(
                 name='test-subscription',
                 subscription_token='test-subscription-token'
@@ -247,8 +246,8 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(calls, [('POST', '/panel/api/clients/del/user-u1-in101', self.backend_id)])
         with self.app.app_context():
-            self.assertIsNone(UserXuiClient.query.get(mapping_id))
-            self.assertIsNotNone(UserXuiClient.query.get(other_mapping_id))
+            self.assertIsNone(db.session.get(UserXuiClient, mapping_id))
+            self.assertIsNotNone(db.session.get(UserXuiClient, other_mapping_id))
 
     def test_delete_remote_failure_keeps_local_mapping(self):
         with self.app.app_context():
@@ -273,7 +272,7 @@ class UserXuiClientsTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         with self.app.app_context():
-            self.assertIsNotNone(UserXuiClient.query.get(mapping_id))
+            self.assertIsNotNone(db.session.get(UserXuiClient, mapping_id))
 
     def test_global_inbound_delete_removes_user_mapping_cache(self):
         with self.app.app_context():
@@ -302,7 +301,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(calls[0][1], '/panel/api/inbounds/del/101')
         self.assertEqual(response.get_json()['deleted_mappings'], 1)
         with self.app.app_context():
-            self.assertIsNone(UserXuiClient.query.get(mapping_id))
+            self.assertIsNone(db.session.get(UserXuiClient, mapping_id))
 
     def test_update_client_limit_uses_string_uuid_when_remote_get_returns_numeric_id(self):
         client_email = 'user-u1-in101'
@@ -512,7 +511,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertFalse(updated_inbounds)
         with self.app.app_context():
-            self.assertEqual(UserXuiClient.query.get(mapping_id).traffic_limit, 3 * 1024 * 1024 * 1024)
+            self.assertEqual(db.session.get(UserXuiClient, mapping_id).traffic_limit, 3 * 1024 * 1024 * 1024)
 
     def test_user_subscription_includes_xui_proxy_and_userinfo(self):
         raw_inbound = inbound(101)
@@ -547,6 +546,8 @@ class UserXuiClientsTest(unittest.TestCase):
                 last_sync_at=datetime.utcnow()
             )
             db.session.add(mapping)
+            # 用户已用流量来自账本（同步累加），这里直接设定账本值。
+            db.session.get(User, self.user_id).traffic_used = 12
             db.session.commit()
 
         with self.app.test_client() as client:
@@ -625,7 +626,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'uuid': '00000000-0000-4000-8000-000000000010'
         }])
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             user.custom_slug = 'custom-user'
             user.legacy_slug_enabled = True
             db.session.commit()
@@ -638,7 +639,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(invalid_response.status_code, 404)
 
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             user.enabled = False
             db.session.commit()
         with self.app.test_client() as client:
@@ -646,7 +647,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(disabled_response.status_code, 404)
 
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             user.enabled = True
             user.traffic_limit = 1
             user.traffic_used = 2
@@ -708,7 +709,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'id': '00000000-0000-4000-8000-000000000001'
         }]
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             user.traffic_limit = 2 * 1024 * 1024 * 1024
             db.session.add(UserXuiClient(
                 user_id=self.user_id,
@@ -777,7 +778,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(data['client']['subscription_effective_host'], 'forward.example.test')
         self.assertEqual(data['client']['subscription_effective_port'], 443)
         with self.app.app_context():
-            mapping = UserXuiClient.query.get(mapping_id)
+            mapping = db.session.get(UserXuiClient, mapping_id)
             self.assertEqual(mapping.subscription_host, 'forward.example.test')
             self.assertEqual(mapping.subscription_port, 443)
 
@@ -813,6 +814,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 raw_client=json.dumps(raw_client),
                 last_sync_at=datetime.utcnow()
             ))
+            db.session.get(User, self.user_id).traffic_used = 24
             db.session.commit()
 
         with self.app.test_client() as client, patch('app._xui_request', side_effect=AssertionError):
@@ -846,8 +848,9 @@ class UserXuiClientsTest(unittest.TestCase):
             'id': '00000000-0000-4000-8000-000000000001'
         }]
         with self.app.app_context():
-            user = User.query.get(self.user_id)
+            user = db.session.get(User, self.user_id)
             user.traffic_limit = 10
+            user.traffic_used = 11
             db.session.add(UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -898,6 +901,7 @@ class UserXuiClientsTest(unittest.TestCase):
                         expiryTime=1, total=100)
             add_mapping(204, 'user-u1-in204', '00000000-0000-4000-8000-000000000204',
                         up=70, down=30, total=100)
+            db.session.get(User, self.user_id).traffic_used = 48
             db.session.commit()
 
         with self.app.test_client() as client:

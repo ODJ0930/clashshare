@@ -6,9 +6,12 @@
 import base64
 import ipaddress
 import json
+import logging
 import re
 import urllib.parse
 from typing import Dict, List, Optional, Any
+
+logger = logging.getLogger(__name__)
 
 
 class ProxyParser:
@@ -579,7 +582,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 SS 链接失败: {e}")
+            logger.warning(f"解析 SS 链接失败: {e}")
             return None
     
     @staticmethod
@@ -625,7 +628,7 @@ class ProxyParser:
                 'obfs-param': obfs_param,
             }
         except Exception as e:
-            print(f"解析 SSR 链接失败: {e}")
+            logger.warning(f"解析 SSR 链接失败: {e}")
             return None
     
     @staticmethod
@@ -687,7 +690,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 VMess 链接失败: {e}")
+            logger.warning(f"解析 VMess 链接失败: {e}")
             return None
     
     @staticmethod
@@ -795,7 +798,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 VLESS 链接失败: {e}")
+            logger.warning(f"解析 VLESS 链接失败: {e}")
             return None
     
     @staticmethod
@@ -857,7 +860,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 Hysteria2 链接失败: {e}")
+            logger.warning(f"解析 Hysteria2 链接失败: {e}")
             return None
 
     @staticmethod
@@ -972,7 +975,7 @@ class ProxyParser:
 
             return node
         except Exception as e:
-            print(f"解析 AnyTLS 链接失败: {e}")
+            logger.warning(f"解析 AnyTLS 链接失败: {e}")
             return None
     
     @staticmethod
@@ -1066,7 +1069,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 Trojan 链接失败: {e}")
+            logger.warning(f"解析 Trojan 链接失败: {e}")
             return None
     
     @staticmethod
@@ -1139,7 +1142,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 HTTP/HTTPS 链接失败: {e}")
+            logger.warning(f"解析 HTTP/HTTPS 链接失败: {e}")
             return None
     
     @staticmethod
@@ -1210,7 +1213,7 @@ class ProxyParser:
             
             return node
         except Exception as e:
-            print(f"解析 SOCKS 链接失败: {e}")
+            logger.warning(f"解析 SOCKS 链接失败: {e}")
             return None
     
     @staticmethod
@@ -1272,30 +1275,32 @@ class ProxyParser:
             validated_proxies = []
             for idx, proxy in enumerate(proxies):
                 if not isinstance(proxy, dict):
-                    print(f"节点 {idx+1} 不是字典类型，跳过")
+                    logger.debug(f"节点 {idx+1} 不是字典类型，跳过")
                     continue
                 
                 # 只验证必须包含 name 和 type
                 if 'name' not in proxy:
-                    print(f"节点 {idx+1} 缺少 name 字段，跳过")
+                    logger.debug(f"节点 {idx+1} 缺少 name 字段，跳过")
                     continue
                     
                 if 'type' not in proxy:
-                    print(f"节点 {idx+1} ({proxy.get('name')}) 缺少 type 字段，跳过")
+                    logger.debug(f"节点 {idx+1} ({proxy.get('name')}) 缺少 type 字段，跳过")
                     continue
                 
-                # 原样保存，完全不做修改
-                print(f"节点 {idx+1}: {proxy.get('name')} [{proxy.get('type')}]")
+                # 保留原始字段，但去掉以 __ 开头的服务端内部字段（外部订阅不可信，
+                # 不能借此伪造 __chain_links 等内部引用）。
+                proxy = {key: value for key, value in proxy.items() if not str(key).startswith('__')}
+                logger.debug(f"节点 {idx+1}: {proxy.get('name')} [{proxy.get('type')}]")
                 validated_proxies.append(proxy)
             
-            print(f"成功导入 {len(validated_proxies)}/{len(proxies)} 个节点")
+            logger.debug(f"成功导入 {len(validated_proxies)}/{len(proxies)} 个节点")
             return validated_proxies
         
         except ImportError:
-            print("警告: yaml 模块未安装，无法解析 YAML 格式")
+            logger.warning("警告: yaml 模块未安装，无法解析 YAML 格式")
             return []
         except Exception as e:
-            print(f"解析 YAML 配置失败: {e}")
+            logger.warning(f"解析 YAML 配置失败: {e}")
             return []
     
     @staticmethod
@@ -1320,23 +1325,23 @@ class ProxyParser:
             is_yaml = True
         
         if is_yaml:
-            print("检测到 YAML 格式订阅，正在解析...")
+            logger.debug("检测到 YAML 格式订阅，正在解析...")
             proxies = ProxyParser.parse_yaml_proxies(content)
             if proxies:
-                print(f"从 YAML 格式解析到 {len(proxies)} 个节点")
+                logger.debug(f"从 YAML 格式解析到 {len(proxies)} 个节点")
                 return proxies
             else:
-                print("YAML 解析失败，尝试其他格式...")
+                logger.debug("YAML 解析失败，尝试其他格式...")
         
         # 2. 尝试 base64 解码（传统订阅格式）
         try:
             decoded = base64.b64decode(content + '=' * (4 - len(content) % 4)).decode('utf-8')
             lines = decoded.strip().split('\n')
-            print("检测到 Base64 编码订阅")
-        except:
+            logger.debug("检测到 Base64 编码订阅")
+        except Exception:
             # 如果不是 base64，直接按行分割
             lines = content.strip().split('\n')
-            print("检测到纯文本订阅")
+            logger.debug("检测到纯文本订阅")
         
         # 3. 逐行解析节点链接
         for line in lines:

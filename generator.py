@@ -3,8 +3,12 @@ Clash Meta 配置生成器
 生成包含代理节点和分流规则的完整 Clash 配置
 """
 
+import logging
+
 import yaml
 from typing import List, Dict, Any
+
+logger = logging.getLogger(__name__)
 
 try:
     from yaml import CDumper as YamlDumper
@@ -85,7 +89,11 @@ class ClashConfigGenerator:
             cleaned_proxy = self._strip_internal_fields(proxy)
             proxy_name = cleaned_proxy.get('name')
 
-            if not proxy_name or proxy_name in seen_names:
+            if not proxy_name:
+                continue
+            if proxy_name in seen_names:
+                # 调用方应先做重名处理；这里兜底并记录，避免节点被无声丢弃。
+                logger.warning('Clash 配置中出现重名节点，已跳过: %s', proxy_name)
                 continue
 
             seen_names.add(proxy_name)

@@ -5,7 +5,7 @@ from unittest.mock import patch
 from urllib.parse import unquote
 
 import yaml
-from flask import Flask
+from test_support import isolated_app, login
 
 import app as app_module
 from models import db, Node, Subscription, User, UserNode
@@ -13,14 +13,7 @@ from models import db, Node, Subscription, User, UserNode
 
 class NodeOrderTest(unittest.TestCase):
     def setUp(self):
-        self.app = Flask(__name__)
-        self.app.config.update(TESTING=True, SECRET_KEY='test', SQLALCHEMY_DATABASE_URI='sqlite://')
-        db.init_app(self.app)
-        for rule in app_module.app.url_map.iter_rules():
-            if rule.endpoint != 'static':
-                self.app.add_url_rule(rule.rule, rule.endpoint,
-                                      app_module.app.view_functions[rule.endpoint], methods=rule.methods)
-        self.app.after_request(app_module.clear_subscription_cache_after_api_write)
+        self.app = isolated_app()
         self.context = self.app.app_context()
         self.context.push()
         db.create_all()
@@ -40,8 +33,7 @@ class NodeOrderTest(unittest.TestCase):
         db.session.commit()
         self.ids = [node.id for node in nodes]
         self.client = self.app.test_client()
-        with self.client.session_transaction() as session:
-            session['admin_id'] = 1
+        login(self.client)
 
     def tearDown(self):
         db.session.remove()

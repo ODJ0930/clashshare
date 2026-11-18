@@ -1,7 +1,8 @@
 import unittest
 from unittest.mock import patch
 
-from app import app, _build_inbound_payload, XuiApiError
+from app import db, _build_inbound_payload, XuiApiError
+from test_support import isolated_app, login
 
 
 class XuiInboundPayloadTest(unittest.TestCase):
@@ -124,9 +125,11 @@ class XuiInboundPayloadTest(unittest.TestCase):
             forwarded['config_id'] = config_id
             return {'success': True, 'msg': 'ok'}
 
-        with app.test_client() as client:
-            with client.session_transaction() as session:
-                session['admin_id'] = 1
+        test_app = isolated_app()
+        with test_app.app_context():
+            db.create_all()
+        with test_app.test_client() as client:
+            login(client)
 
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post('/api/xui/inbounds', json={
@@ -221,9 +224,11 @@ class XuiInboundPayloadTest(unittest.TestCase):
             forwarded['config_id'] = config_id
             return {'success': True, 'obj': {'privateKey': 'priv', 'publicKey': 'pub'}}
 
-        with app.test_client() as client:
-            with client.session_transaction() as session:
-                session['admin_id'] = 1
+        test_app = isolated_app()
+        with test_app.app_context():
+            db.create_all()
+        with test_app.test_client() as client:
+            login(client)
 
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.get('/api/xui/server/x25519-cert?backend_id=7')
