@@ -3,7 +3,7 @@ import unittest
 import yaml
 
 from app import db, _subscription_cache
-from test_support import isolated_app
+from test_support import isolated_app, login
 from models import Node, Subscription
 
 
@@ -77,8 +77,7 @@ class DialerProxyChainSyncTest(unittest.TestCase):
 
     @staticmethod
     def login(client):
-        with client.session_transaction() as session:
-            session['admin_id'] = 1
+        login(client)
 
     def test_back_node_config_update_propagates_through_multiple_chain_levels(self):
         updated_config = {

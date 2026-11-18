@@ -142,21 +142,15 @@ class ShadowsocksImportTest(unittest.TestCase):
         from models import db, Node, Subscription, User
         import yaml
 
-        test_app = Flask(__name__)
-        test_app.config.update(TESTING=True, SECRET_KEY='obfs-test', SQLALCHEMY_DATABASE_URI='sqlite://')
-        db.init_app(test_app)
-        for rule in app_module.app.url_map.iter_rules():
-            if rule.endpoint != 'static':
-                test_app.add_url_rule(rule.rule, rule.endpoint,
-                                      app_module.app.view_functions[rule.endpoint], methods=rule.methods)
+        from test_support import isolated_app, login
+        test_app = isolated_app()
 
         with test_app.app_context():
             db.create_all()
             app_module._subscription_cache.clear()
             try:
                 with test_app.test_client() as client:
-                    with client.session_transaction() as session:
-                        session['admin_id'] = 1
+                    login(client)
                     content = ('- {name: HTTP obfs, server: ss.example.test, port: 10012, '
                                'type: ss, cipher: aes-128-gcm, password: test-password, '
                                'plugin: obfs, plugin-opts: {mode: http, host: obfs.example.test}, udp: false}')
@@ -200,17 +194,14 @@ class ShadowsocksImportTest(unittest.TestCase):
         from app import manage_nodes
         from models import db, Node
 
-        test_app = Flask(__name__)
-        test_app.config.update(TESTING=True, SECRET_KEY='ss-parser-test', SQLALCHEMY_DATABASE_URI='sqlite://')
-        db.init_app(test_app)
-        test_app.add_url_rule('/api/nodes', view_func=manage_nodes, methods=['POST'])
+        from test_support import isolated_app, login
+        test_app = isolated_app()
 
         with test_app.app_context():
             db.create_all()
             try:
                 with test_app.test_client() as client:
-                    with client.session_transaction() as session:
-                        session['admin_id'] = 1
+                    login(client)
                     for escaped in (False, True):
                         url = ShadowsocksParserTest.share_url()
                         if escaped:
