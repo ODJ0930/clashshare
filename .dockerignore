@@ -1,0 +1,42 @@
+# 版本控制与 CI
+.git
+.github
+.gitignore
+.dockerignore
+Dockerfile
+
+# 本地数据与密钥（绝不能进入镜像）
+instance/
+*.db
+*.db-wal
+*.db-shm
+*.db.backup.*
+*.backup
+*.sqlite
+*.sqlite3
+.env
+.env.*
+.port
+
+# Python / Node 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+node_modules/
+.pytest_cache/
+
+# 开发工具与系统文件
+.claude/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*.log
+
+# 不需要进入运行镜像的内容
+tests/
+example/
+install.sh
+*.md
