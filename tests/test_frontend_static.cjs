@@ -120,7 +120,10 @@ const SAFE_CALLS = [
     'xuiRingHtml', 'xuiSelectOptions', 'xuiBackendSelectOptions', 'xuiInboundProtocolSections',
     'xuiInboundFieldId', 'xuiBytesToGb', 'xuiGroupHeaderHtml',
     'renderXuiInboundGroupBody', 'renderXuiInboundNodeCard', 'renderXuiInboundClientList',
-    'renderXuiInboundClientItem', 'renderUserOwnedNodeCard', 'userXuiClientBadges', 'xuiClientCountBadge'
+    'renderXuiInboundClientItem', 'renderUserOwnedNodeCard', 'userXuiClientBadges', 'xuiClientCountBadge',
+    // renderers.js 内部的 HTML 片段函数（每个都在内部转义所有动态值）
+    'icon', 'iconButton', 'overflowMenu', 'statusBadge', 'cellLabel', 'protocolBadge', 'nodeFlag',
+    'trafficCell', 'emptyNote', 'meterLevel', 'backendStatusBadge'
 ];
 const SAFE_CALL_RE = new RegExp(`(?<![\\w.$])(?:${SAFE_CALLS.join('|')})\\(`, 'g');
 
@@ -272,6 +275,11 @@ test('every declarative action is registered', () => {
         const src = read(file);
         for (const hit of findAll(src, /(?:\bact|\bonChange|\bonInput)\(\s*'(\w+)'/)) note(hit.text.match(/'(\w+)'/)[1], `${file}:${hit.line}`);
         for (const hit of findAll(src, /changeAction:\s*'(\w+)'/)) note(hit.text.match(/'(\w+)'/)[1], `${file}:${hit.line}`);
+        // iconButton(icon, label, 'action', ...) 与 overflowMenu 的 { action: 'name' }
+        for (const hit of findAll(src, /\biconButton\(\s*(?:'[^']*'|[^,()]+(?:\([^)]*\))?)\s*,\s*(?:'[^']*'|[^,()]+(?:\([^)]*\))?)\s*,\s*'(\w+)'/)) {
+            note(hit.text.match(/'(\w+)'$/)[1], `${file}:${hit.line}`);
+        }
+        for (const hit of findAll(src, /\baction:\s*'(\w+)'/)) note(hit.text.match(/'(\w+)'/)[1], `${file}:${hit.line}`);
         for (const hit of findAll(src, /dataset\.action = '(\w+)'/)) note(hit.text.match(/'(\w+)'/)[1], `${file}:${hit.line}`);
     }
     const missing = [...used].filter(([name]) => !registered.has(name)).map(([name, where]) => `${name} (${where})`);

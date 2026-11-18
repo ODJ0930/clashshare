@@ -204,7 +204,7 @@ function activateTab(tabName) {
         item.classList.toggle('active', active);
         if (active) {
             item.setAttribute('aria-current', 'page');
-            label = (item.querySelector(':scope > span:not(.icon)')?.textContent || item.textContent).trim();
+            label = (item.querySelector('.nav-label')?.textContent || item.textContent).trim();
         } else {
             item.removeAttribute('aria-current');
         }
@@ -212,11 +212,115 @@ function activateTab(tabName) {
     document.querySelectorAll('.tab-content').forEach(tab => {
         tab.classList.toggle('active', tab.id === `${tabName}-tab`);
     });
+    document.querySelectorAll('[data-tab-actions]').forEach(group => {
+        group.hidden = group.dataset.tabActions !== tabName;
+    });
     const breadcrumb = $('breadcrumbCurrent');
     if (breadcrumb) breadcrumb.textContent = label;
-    document.title = `${label || '管理面板'} - Clash 订阅管理系统`;
+    document.title = `${label || '管理面板'} - ClashShare`;
+    closeNavDrawer();
     if (tabName === 'xui') loadXuiDashboard().catch(reportError);
     else xuiPoller.sync(false);
+    if (tabName === 'overview') refreshOverviewXuiStatus();
+}
+
+// ============ 布局：侧栏折叠（≥1024px）与抽屉导航（<768px） ============
+
+const SIDEBAR_STORAGE_KEY = 'clashshare.sidebarCollapsed';
+
+function applySidebarCollapsed(collapsed) {
+    document.body.classList.toggle('sidebar-collapsed', collapsed);
+    document.querySelectorAll('[data-action="toggleSidebar"]').forEach(button => {
+        button.setAttribute('aria-pressed', String(collapsed));
+        button.title = collapsed ? '展开侧栏' : '收起侧栏';
+        const text = button.querySelector('.nav-label');
+        if (text) text.textContent = collapsed ? '展开侧栏' : '收起侧栏';
+    });
+}
+
+function toggleSidebar() {
+    const collapsed = !document.body.classList.contains('sidebar-collapsed');
+    applySidebarCollapsed(collapsed);
+    try {
+        localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
+    } catch (error) {
+        // 存储不可用时只影响本次会话
+    }
+}
+
+function restoreSidebarState() {
+    let collapsed = false;
+    try {
+        collapsed = localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
+    } catch (error) {
+        collapsed = false;
+    }
+    applySidebarCollapsed(collapsed);
+}
+
+function setNavDrawer(open) {
+    const isOpen = document.body.classList.contains('nav-open');
+    if (isOpen === open) return;
+    document.body.classList.toggle('nav-open', open);
+    document.querySelectorAll('[data-action="openNavDrawer"]').forEach(button => {
+        button.setAttribute('aria-expanded', String(open));
+    });
+    if (open) document.querySelector('#sidebar .nav-item.active')?.focus({ preventScroll: true });
+    else if (document.activeElement?.closest?.('#sidebar')) document.querySelector('[data-action="openNavDrawer"]')?.focus({ preventScroll: true });
+}
+
+function openNavDrawer() {
+    setNavDrawer(true);
+}
+
+function closeNavDrawer() {
+    setNavDrawer(false);
+}
+
+// ============ 概览（基于已加载的数据，无额外接口） ============
+
+function setStatMeta(id, text) {
+    const node = $(id);
+    if (node) node.textContent = text;
+}
+
+function renderOverview() {
+    const nodes = nodeState.items;
+    const users = userState.items;
+    const subs = subState.items;
+    if (nodeState.loaded) {
+        const protocols = new Set(nodes.map(node => String(node.protocol || '').toLowerCase())).size;
+        const relays = nodes.filter(node => node.protocol === 'relay' || node.dialer_proxy).length;
+        setStatMeta('stat-nodes-meta', `${protocols} 种协议${relays ? ` · ${relays} 个链式` : ''}`);
+        const container = $('overview-protocols');
+        if (container) container.innerHTML = R.overviewProtocols(nodes);
+    }
+    if (userState.loaded) {
+        const enabled = users.filter(user => user.enabled).length;
+        setStatMeta('stat-users-meta', `${enabled} 启用 · ${users.length - enabled} 停用`);
+        const container = $('overview-traffic');
+        if (container) container.innerHTML = R.overviewTraffic(users);
+    }
+    if (subState.loaded) {
+        const enabled = subs.filter(sub => sub.enabled !== false).length;
+        setStatMeta('stat-subscriptions-meta', `${enabled} 启用 · ${subs.length - enabled} 停用`);
+    }
+    if (templateState.loaded) {
+        const fallback = templateState.items.find(template => template.is_default);
+        setStatMeta('stat-templates-meta', fallback ? `默认：${fallback.name}` : '未设置默认模板');
+    }
+    if (xuiState.loaded) {
+        const container = $('overview-xui');
+        if (container) container.innerHTML = R.overviewXui(xuiState.backends, xuiState.statuses);
+    }
+}
+
+/** 概览页可见时检测一次已配置后端的在线状态（复用现有状态接口与进行中的请求）。 */
+function refreshOverviewXuiStatus() {
+    if (!xuiState.loaded || !xuiState.backends.some(backend => backend.configured)) return;
+    const stale = xuiState.backends.some(backend => backend.configured && !xuiState.statuses[backend.id]?.loaded);
+    if (!stale) return;
+    refreshXuiStatuses().then(renderOverview).catch(error => { if (!isAbortError(error)) reportError(error); });
 }
 
 const refresh = createRefresher({
@@ -242,6 +346,7 @@ async function loadStats() {
         $('stat-nodes').textContent = String(stats.nodes ?? 0);
         $('stat-users').textContent = String(stats.users ?? 0);
         $('stat-templates').textContent = String(stats.templates ?? 0);
+        renderOverview();
     } catch (error) {
         if (!isAbortError(error)) reportError(error, '加载统计信息失败');
     }
@@ -258,6 +363,7 @@ function loadSubscriptions() {
             renderRows(tbody, subState.items, R.subscriptionRow, {
                 colspan: 6, empty: '暂无分组，点击右上角“创建分组”添加'
             });
+            renderOverview();
         }
     });
 }
@@ -404,9 +510,9 @@ function renderNodes() {
     renderRows(tbody, nodeState.items, R.nodeRow, {
         colspan: 7, empty: '暂无节点，点击右上角添加、导入或手动创建节点'
     });
-    tbody.querySelectorAll('.node-drag-handle').forEach(handle => { handle.style.touchAction = 'none'; });
     $('selectAllNodes').checked = false;
     updateBatchDeleteButton();
+    renderOverview();
 }
 
 function showAddNodeModal() {
@@ -487,7 +593,8 @@ function updateBatchDeleteButton() {
     const total = document.querySelectorAll('#nodes-table .node-checkbox').length;
     const button = $('batchDeleteBtn');
     setVisible(button, checked > 0);
-    if (checked > 0) button.textContent = `🗑️ 批量删除 (${checked})`;
+    const label = button?.querySelector('.btn-text');
+    if (checked > 0 && label) label.textContent = `批量删除 (${checked})`;
     const selectAll = $('selectAllNodes');
     selectAll.checked = total > 0 && checked === total;
     selectAll.indeterminate = checked > 0 && checked < total;
@@ -590,7 +697,7 @@ async function moveNodeToPosition(nodeId) {
 function loadUsers() {
     const tbody = tbodyOf('users-table');
     return loadResource({
-        key: 'users', url: '/api/users', state: userState, tbody, colspan: 10,
+        key: 'users', url: '/api/users', state: userState, tbody, colspan: 9,
         apply: users => {
             userState.items = Array.isArray(users) ? users : [];
             const existingIds = new Set(userState.items.map(user => Number(user.id)));
@@ -600,8 +707,9 @@ function loadUsers() {
             renderRows(tbody, userState.items, user => R.userRows(user, {
                 origin: location.origin,
                 expanded: userState.expanded.has(Number(user.id))
-            }), { colspan: 10, empty: '暂无用户，点击右上角“添加用户”创建' });
+            }), { colspan: 9, empty: '暂无用户，点击右上角“添加用户”创建' });
             userState.expanded.forEach(id => loadUserOwnedNodes(id));
+            renderOverview();
         }
     });
 }
@@ -621,7 +729,6 @@ function toggleUserOwnedNodes(userId) {
     const button = document.querySelector(`[data-user-node-toggle="${id}"]`);
     if (button) {
         button.classList.toggle('expanded', expanded);
-        button.textContent = expanded ? '▾' : '▸';
         button.setAttribute('aria-expanded', String(expanded));
         button.setAttribute('aria-label', expanded ? '收起节点' : '展开节点');
     }
@@ -1063,7 +1170,7 @@ function renderUserXuiClients(clients) {
                 </div>
                 <div class="user-node-create-footer">
                     <button class="btn btn-secondary btn-small" type="button" data-user-xui-save-button="${esc(client.id)}" ${act('updateUserXuiClient', client.id)}>保存到 3x-ui</button>
-                    <button class="btn btn-danger btn-small" type="button" ${act('deleteUserXuiClient', client.id)}>删除客户端</button>
+                    <button class="btn btn-danger-soft btn-small" type="button" ${act('deleteUserXuiClient', client.id)}>删除客户端</button>
                 </div>
             </div>
         `;
@@ -1585,7 +1692,7 @@ async function loadXuiDashboard() {
     renderXuiBackendCards();
     renderXuiInboundGroups();
     const backend = getCurrentXuiBackend();
-    const tasks = [refreshXuiStatuses()];
+    const tasks = [refreshXuiStatuses().then(renderOverview)];
     if (backend && backend.configured) {
         tasks.push(loadXuiInbounds(backend.id, { withClients: false }), loadXuiClients(backend.id));
     }
@@ -1650,7 +1757,7 @@ function xuiRingHtml(key, label) {
 function xuiBackendCardHtml(backend) {
     return `
         <div class="xui-card-header">
-            <div class="xui-card-icon" aria-hidden="true">🔌</div>
+            <div class="xui-card-icon" aria-hidden="true">${R.icon('server')}</div>
             <div class="xui-card-title">
                 <strong>${esc(backend.name || `后端 ${backend.id}`)}</strong>
                 <span>${esc(backend.base_url || '未填写地址')}</span>
@@ -1670,8 +1777,8 @@ function xuiBackendCardHtml(backend) {
         </div>
         <div class="xui-card-actions" data-action-boundary>
             <button type="button" class="btn btn-secondary btn-small" ${act('showXuiBackendModal', backend.id)}>编辑</button>
-            <button type="button" class="btn btn-info btn-small" ${act('testXuiBackendCard', backend.id)}>测试</button>
-            <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiBackend', backend.id)}>删除</button>
+            <button type="button" class="btn btn-secondary btn-small" ${act('testXuiBackendCard', backend.id)}>测试</button>
+            <button type="button" class="btn btn-danger-soft btn-small" ${act('deleteXuiBackend', backend.id)}>删除</button>
         </div>
     `;
 }
@@ -2035,10 +2142,10 @@ async function toggleXuiInboundGroup(backendId) {
 function updateXuiGroupStatusBadge(item, backend) {
     const badge = item.querySelector('[data-metric="group-state"]');
     if (!badge) return;
-    const online = xuiState.statuses[backend.id]?.online;
-    const className = `badge ${!backend.configured ? 'badge-secondary' : (online ? 'badge-success' : 'badge-info')}`;
+    const state = xuiBackendStateBadge(backend);
+    const className = `badge ${state.className}`;
     if (badge.className !== className) badge.className = className;
-    setNodeText(badge, !backend.configured ? '未配置' : (online ? '在线' : '待检测'));
+    setNodeText(badge, state.text);
 }
 
 function xuiGroupHeaderHtml(backend, group, expanded) {
@@ -2046,7 +2153,7 @@ function xuiGroupHeaderHtml(backend, group, expanded) {
         ? `${group.inbounds.length} 个节点`
         : (group.loading ? '加载中' : '点击展开');
     return `
-        <span class="xui-inbound-caret" aria-hidden="true">${expanded ? '▼' : '▶'}</span>
+        <span class="xui-inbound-caret" aria-hidden="true">${R.icon('chevron-right')}</span>
         <span class="xui-inbound-title">
             <strong>${esc(backend.name || `后端 ${backend.id}`)}</strong>
             <small>${esc(backend.base_url || '未填写地址')} · 订阅地址 ${esc(backend.public_host || '自动提取')}</small>
@@ -2166,8 +2273,8 @@ function renderXuiInboundNodeCard(inbound, backendId, clientGroup) {
                     </div>
                     <div class="xui-node-actions">
                         <button type="button" class="btn btn-primary btn-small" ${act('showAddXuiClientModal', backendId, inbound.id)}>新增客户端</button>
-                        <button type="button" class="btn btn-info btn-small" ${act('showEditXuiInboundModal', inbound.id, backendId)}>编辑节点</button>
-                        <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiInbound', inbound.id, backendId)}>删除节点</button>
+                        <button type="button" class="btn btn-secondary btn-small" ${act('showEditXuiInboundModal', inbound.id, backendId)}>编辑节点</button>
+                        <button type="button" class="btn btn-danger-soft btn-small" ${act('deleteXuiInbound', inbound.id, backendId)}>删除节点</button>
                     </div>
                 </div>
                 <div class="xui-node-meta">
@@ -2241,8 +2348,8 @@ function renderXuiInboundClientItem(client, backendId) {
             </div>
             <div class="xui-client-expiry">${esc(formatXuiExpiry(client.expiryTime))}</div>
             <div class="action-buttons">
-                <button type="button" class="btn btn-info btn-small" ${act('showEditXuiClientModal', client.email, backendId)}>编辑</button>
-                <button type="button" class="btn btn-danger btn-small" ${act('deleteXuiClient', client.email, backendId)}>删除</button>
+                <button type="button" class="btn btn-secondary btn-small" ${act('showEditXuiClientModal', client.email, backendId)}>编辑</button>
+                <button type="button" class="btn btn-danger-soft btn-small" ${act('deleteXuiClient', client.email, backendId)}>删除</button>
             </div>
         </div>
     `;
@@ -2482,9 +2589,9 @@ function xuiInboundProtocolSections(prefix, settings) {
             </div>
             <div class="form-group xui-span-2">
                 <div class="xui-form-actions xui-inline-actions">
-                    <button type="button" class="btn btn-info btn-small" ${act('fillXuiVlessAuth', prefix, 'x25519')}>X25519 认证</button>
-                    <button type="button" class="btn btn-info btn-small" ${act('fillXuiVlessAuth', prefix, 'mlkem768')}>ML-KEM-768 认证</button>
-                    <button type="button" class="btn btn-danger btn-small" ${act('clearXuiVlessAuth', prefix)}>清除</button>
+                    <button type="button" class="btn btn-secondary btn-small" ${act('fillXuiVlessAuth', prefix, 'x25519')}>X25519 认证</button>
+                    <button type="button" class="btn btn-secondary btn-small" ${act('fillXuiVlessAuth', prefix, 'mlkem768')}>ML-KEM-768 认证</button>
+                    <button type="button" class="btn btn-danger-soft btn-small" ${act('clearXuiVlessAuth', prefix)}>清除</button>
                 </div>
                 <small id="${xuiInboundFieldId(prefix, 'VlessAuthSelected')}">已选择：${escapeHtml(vlessAuthSelected)}</small>
             </div>
@@ -2502,7 +2609,7 @@ function xuiInboundProtocolSections(prefix, settings) {
                     <div class="xui-fallback-header">
                         <span>Fallbacks</span>
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" ${act('addXuiVlessFallback', prefix)}>添加回落</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('addXuiVlessFallback', prefix)}>添加回落</button>
                             <button type="button" class="btn btn-secondary btn-small" ${act('fillXuiVlessFallbacks', prefix)}>全部添加</button>
                         </div>
                     </div>
@@ -2985,8 +3092,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions">
-                            <button type="button" class="btn btn-info btn-small" ${act('fillXuiTlsCertFromBackend', prefix)}>从面板设置证书</button>
-                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiTlsCertificate', prefix)}>清除</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('fillXuiTlsCertFromBackend', prefix)}>从面板设置证书</button>
+                            <button type="button" class="btn btn-danger-soft btn-small" ${act('clearXuiTlsCertificate', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group">
@@ -3024,8 +3131,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions">
-                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiEchCertificate', prefix)}>获取 ECH 证书</button>
-                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiEchFields', prefix)}>清除</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('fetchXuiEchCertificate', prefix)}>获取 ECH 证书</button>
+                            <button type="button" class="btn btn-danger-soft btn-small" ${act('clearXuiEchFields', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3098,8 +3205,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiRealityCertificate', prefix)}>获取新证书</button>
-                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiRealityCertificate', prefix)}>清除</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('fetchXuiRealityCertificate', prefix)}>获取新证书</button>
+                            <button type="button" class="btn btn-danger-soft btn-small" ${act('clearXuiRealityCertificate', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3112,8 +3219,8 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                     </div>
                     <div class="form-group xui-span-2">
                         <div class="xui-form-actions xui-inline-actions">
-                            <button type="button" class="btn btn-info btn-small" ${act('fetchXuiMldsa65Seed', prefix)}>获取 Seed</button>
-                            <button type="button" class="btn btn-danger btn-small" ${act('clearXuiMldsa65Seed', prefix)}>清除</button>
+                            <button type="button" class="btn btn-secondary btn-small" ${act('fetchXuiMldsa65Seed', prefix)}>获取 Seed</button>
+                            <button type="button" class="btn btn-danger-soft btn-small" ${act('clearXuiMldsa65Seed', prefix)}>清除</button>
                         </div>
                     </div>
                     <div class="form-group xui-span-2">
@@ -3166,7 +3273,7 @@ function renderXuiInboundEditor(prefix, inbound = null) {
                 </div>
                 <div class="xui-form-actions">
                     <button type="button" class="btn btn-secondary btn-small" ${act('updateXuiInboundAdvancedPreview', prefix, true)}>从表单生成 JSON</button>
-                    <button type="button" class="btn btn-info btn-small" ${act('applyXuiInboundAdvancedJson', prefix)}>从 JSON 回填表单</button>
+                    <button type="button" class="btn btn-secondary btn-small" ${act('applyXuiInboundAdvancedJson', prefix)}>从 JSON 回填表单</button>
                     <button type="button" class="btn btn-secondary btn-small" ${act('formatXuiInboundAdvancedJson', prefix)}>格式化</button>
                 </div>
             </div>
@@ -4210,6 +4317,7 @@ function loadTemplates() {
             renderRows(tbody, templateState.items, R.templateRow, {
                 colspan: 6, empty: '暂无模板，点击右上角创建或导入模板'
             });
+            renderOverview();
         }
     });
 }
@@ -4492,7 +4600,7 @@ function renderNodeConfigFields(container, protocol, config) {
             uuidBtn.type = 'button';
             uuidBtn.className = 'btn btn-secondary btn-small';
             uuidBtn.classList.add('uuid-generate-btn');
-            uuidBtn.textContent = '🎲 生成UUID';
+            uuidBtn.innerHTML = `${R.icon('shuffle')}<span>生成 UUID</span>`;
             uuidBtn.addEventListener('click', () => {
                 input.value = generateUUID();
                 input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4896,7 +5004,7 @@ async function deleteRelayNode(id) {
 
 function registerDashboardActions() {
     registerActions({
-        logout,
+        logout, toggleSidebar, openNavDrawer, closeNavDrawer,
         copyToClipboard: text => copyText(String(text)),
         // 订阅
         showAddSubscriptionModal, addSubscription, deleteSubscription, toggleSubscriptionEnabled,
@@ -4939,6 +5047,11 @@ function registerDashboardActions() {
 
 function init() {
     registerDashboardActions();
+    window.lucide?.createIcons({ attrs: { 'aria-hidden': 'true', focusable: 'false' } });
+    restoreSidebarState();
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && document.body.classList.contains('nav-open')) closeNavDrawer();
+    });
     linkLabels(document);
     bindXuiBackendDraftDirtyHandlers();
     setupNodeSorting();
@@ -4957,6 +5070,8 @@ function init() {
                 if (!loaded) return;
                 renderXuiBackendCards();
                 renderXuiInboundGroups();
+                renderOverview();
+                if (tabFromHash() === 'overview') refreshOverviewXuiStatus();
             })
             .catch(error => { if (!isAbortError(error)) reportError(error, '加载 3x-ui 后端失败'); });
     }

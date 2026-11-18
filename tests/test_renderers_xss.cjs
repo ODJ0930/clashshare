@@ -102,6 +102,33 @@ test('selection items escape titles/meta and use labels instead of click handler
     assert.ok(html.includes('data-change="updateRelayCount"'));
 });
 
+test('node rows render a local flag image only for recognised countries', () => {
+    const html = R.nodeRow({ id: 1, name: '🇭🇰 香港 01', protocol: 'vless', order: 0 });
+    assert.match(html, /<img class="flag" src="\/static\/img\/flags\/hk\.svg"/);
+    assert.ok(html.includes('title="🇭🇰 香港 01"'), '完整名称保留在 title 中');
+    assert.doesNotMatch(R.nodeRow(evilNode), /<img\b/i);
+});
+
+test('row action buttons are labelled icon buttons', () => {
+    const html = R.nodeRow({ id: 2, name: 'n', protocol: 'ss', order: 0 });
+    const buttons = html.match(/<button[^>]*class="btn-icon[^"]*"[^>]*>/g) || [];
+    assert.ok(buttons.length >= 4);
+    for (const tag of buttons) {
+        assert.match(tag, /aria-label="[^"]+"/);
+        assert.match(tag, /title="[^"]+"/);
+    }
+});
+
+test('overview renderers escape names and hosts', () => {
+    assertInert(R.overviewProtocols([{ protocol: EVIL }, { protocol: 'ss' }]));
+    const users = [{ username: EVIL, traffic_used: 95, traffic_limit: 100 }, { username: 'ok', traffic_used: 1, traffic_limit: 0 }];
+    const traffic = R.overviewTraffic(users);
+    assertInert(traffic);
+    assert.ok(traffic.includes('meter--danger'));
+    assert.ok(!traffic.includes('>ok<'), '不限流量的用户不出现在列表中');
+    assertInert(R.overviewXui([{ id: 1, name: EVIL, public_host: EVIL, configured: true }], { 1: { loaded: true, online: false } }));
+});
+
 test('userBadges falls back when no users are assigned', () => {
     assert.match(R.userBadges([]), /未分配/);
     assertInert(R.userBadges([EVIL]));

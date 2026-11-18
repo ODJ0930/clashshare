@@ -43,11 +43,15 @@
         return node;
     }
 
-    /** 显示/隐藏元素：同时设置 hidden 与 style.display，避免被 CSS display 规则覆盖。 */
+    /** 显示/隐藏元素：只切换 hidden 属性（全局样式 [hidden] { display: none !important } 保证生效）。 */
     function setVisible(node, visible) {
         if (!node) return;
         node.hidden = !visible;
-        node.style.display = visible ? '' : 'none';
+    }
+
+    /** 静态图标（renderers.js 加载后可用；之前调用返回空字符串）。 */
+    function iconHtml(name) {
+        return window.ClashShareRenderers?.icon(name) || '';
     }
 
     let uidCounter = 0;
@@ -91,15 +95,7 @@
 
     function ensureToastRegion() {
         if (toastRegion && document.body.contains(toastRegion)) return toastRegion;
-        toastRegion = el('div', {
-            className: 'toast-region',
-            'aria-live': 'polite',
-            style: {
-                position: 'fixed', right: '16px', bottom: '16px', zIndex: '2000',
-                display: 'flex', flexDirection: 'column', gap: '8px',
-                maxWidth: 'min(420px, calc(100vw - 32px))'
-            }
-        });
+        toastRegion = el('div', { className: 'toast-region', 'aria-live': 'polite' });
         document.body.append(toastRegion);
         return toastRegion;
     }
@@ -111,29 +107,25 @@
     function toast(message, type = 'info', { action, duration } = {}) {
         const region = ensureToastRegion();
         const isError = type === 'error';
+        const kind = ['success', 'error', 'warning', 'info'].includes(type) ? type : 'info';
         const item = el('div', {
-            className: `toast toast-${type}`,
-            role: isError || type === 'warning' ? 'alert' : 'status',
-            style: {
-                display: 'flex', alignItems: 'flex-start', gap: '10px',
-                padding: '10px 12px', borderRadius: '6px', fontSize: '14px', lineHeight: '1.45',
-                background: isError ? '#fff5f5' : '#fff', color: '#111',
-                border: `1px solid ${isError ? '#c0392b' : '#000'}`,
-                boxShadow: '0 4px 14px rgba(0,0,0,.12)', whiteSpace: 'pre-line'
-            }
+            className: `toast toast-${kind}`,
+            role: isError || kind === 'warning' ? 'alert' : 'status'
         });
-        const text = el('span', { className: 'toast-message', text: String(message || ''), style: { flex: '1' } });
-        item.append(text);
+        const glyph = el('span', { className: 'toast-icon', 'aria-hidden': 'true' });
+        glyph.innerHTML = iconHtml({ success: 'circle-check', error: 'circle-x', warning: 'triangle-alert', info: 'info' }[kind]);
+        const text = el('span', { className: 'toast-message', text: String(message || '') });
+        item.append(glyph, text);
         if (action) {
             item.append(el('button', {
-                type: 'button', className: 'btn btn-secondary btn-small toast-action', text: action.label,
+                type: 'button', className: 'btn btn-secondary btn-xs toast-action', text: action.label,
                 onclick: () => { action.onClick(); dismiss(); }
             }));
         }
         const closeButton = el('button', {
-            type: 'button', className: 'toast-close', 'aria-label': '关闭提示', text: '×',
-            style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '18px', lineHeight: '1' }
+            type: 'button', className: 'toast-close', 'aria-label': '关闭提示', title: '关闭提示'
         });
+        closeButton.innerHTML = iconHtml('x') || '×';
         item.append(closeButton);
         let timer = null;
         function dismiss() {
@@ -217,7 +209,6 @@
         }
         delete modal.dataset.dirty;
         modal.classList.add('is-open');
-        modal.style.display = 'block';
         modal.setAttribute('aria-hidden', 'false');
         syncInert();
         linkLabels(modal);
@@ -231,7 +222,6 @@
         const index = modalStack.indexOf(modal);
         if (index !== -1) modalStack.splice(index, 1);
         modal.classList.remove('is-open');
-        modal.style.display = 'none';
         modal.setAttribute('aria-hidden', 'true');
         modal.inert = false;
         delete modal.dataset.dirty;
@@ -347,14 +337,15 @@
         const cancelButton = cancelText === null ? null : el('button', {
             type: 'button', className: 'btn btn-secondary', text: cancelText || '取消'
         });
-        const closeButton = el('button', { type: 'button', className: 'close', 'aria-label': '关闭', text: '×' });
+        const closeButton = el('button', { type: 'button', className: 'btn-icon modal-close', 'aria-label': '关闭', title: '关闭' });
+        closeButton.innerHTML = iconHtml('x') || '×';
         const content = el('div', {
             className: 'modal-content ui-dialog-content', role, 'aria-modal': 'true', 'aria-labelledby': titleId,
             'aria-describedby': message ? messageId : null
         }, [
             el('div', { className: 'modal-header' }, [el('h2', { id: titleId, text: title || '提示' }), closeButton]),
             el('div', { className: 'modal-body' }, [
-                message ? el('p', { id: messageId, className: 'ui-dialog-message', text: message, style: { whiteSpace: 'pre-line', margin: '0' } }) : null,
+                message ? el('p', { id: messageId, className: 'ui-dialog-message', text: message }) : null,
                 body || null
             ]),
             el('div', { className: 'modal-footer' }, [cancelButton, confirmButton])
@@ -488,6 +479,68 @@
         if (element) dispatch(element, 'input', event);
     });
 
+    // ------------------------------------------------------------------ 溢出菜单（details.menu）
+
+    function closeMenus(except = null) {
+        document.querySelectorAll('details.menu[open]').forEach(menu => {
+            if (menu !== except) menu.removeAttribute('open');
+        });
+    }
+
+    /** 菜单面板使用 fixed 定位，避免被表格容器的 overflow 裁剪。 */
+    function positionMenu(menu) {
+        const trigger = menu.querySelector('summary');
+        const panel = menu.querySelector('.menu-panel');
+        if (!trigger || !panel) return;
+        const rect = trigger.getBoundingClientRect();
+        const width = panel.offsetWidth;
+        const height = panel.offsetHeight;
+        const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+        const below = rect.bottom + 4;
+        const top = below + height > window.innerHeight - 8 ? Math.max(8, rect.top - height - 4) : below;
+        panel.style.left = `${Math.round(left)}px`;
+        panel.style.top = `${Math.round(top)}px`;
+    }
+
+    document.addEventListener('toggle', event => {
+        const menu = event.target;
+        if (!menu?.matches?.('details.menu') || !menu.open) return;
+        closeMenus(menu);
+        positionMenu(menu);
+        menu.querySelector('.menu-item')?.focus({ preventScroll: true });
+    }, true);
+
+    document.addEventListener('click', event => {
+        const menu = event.target.closest?.('details.menu');
+        if (!menu) closeMenus();
+        else if (event.target.closest('.menu-item')) menu.removeAttribute('open');
+    });
+
+    document.addEventListener('keydown', event => {
+        const menu = document.activeElement?.closest?.('details.menu[open]');
+        if (!menu) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            menu.removeAttribute('open');
+            menu.querySelector('summary')?.focus();
+            return;
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            const items = Array.from(menu.querySelectorAll('.menu-item'));
+            if (!items.length) return;
+            event.preventDefault();
+            const index = items.indexOf(document.activeElement);
+            const next = event.key === 'ArrowDown' ? (index + 1) % items.length : (index - 1 + items.length) % items.length;
+            items[next].focus();
+        }
+    }, true);
+
+    window.addEventListener('resize', () => closeMenus());
+    window.addEventListener('scroll', event => {
+        if (!event.target?.closest?.('.menu-panel')) closeMenus();
+    }, true);
+
     // ------------------------------------------------------------------ 列表状态
 
     const STATE_TEXT = { loading: '加载中…', error: '加载失败', empty: '暂无数据' };
@@ -496,11 +549,14 @@
         const block = el('div', {
             className: `${className} list-state list-state--${kind}`,
             role: kind === 'error' ? 'alert' : 'status'
-        }, [el('span', { className: 'list-state-message', text: message || STATE_TEXT[kind] })]);
+        });
+        const glyph = el('span', { className: kind === 'loading' ? 'spinner' : 'list-state-icon', 'aria-hidden': 'true' });
+        if (kind !== 'loading') glyph.innerHTML = iconHtml(kind === 'error' ? 'circle-alert' : 'inbox');
+        block.append(glyph, el('span', { className: 'list-state-message', text: message || STATE_TEXT[kind] }));
         if (kind === 'error' && typeof retry === 'function') {
             const button = el('button', { type: 'button', className: 'btn btn-secondary btn-small list-state-retry', text: '重试' });
             button.addEventListener('click', () => withBusy(button, retry).catch(reportError));
-            block.append(' ', button);
+            block.append(button);
         }
         return block;
     }
@@ -537,7 +593,7 @@
             // 继续降级
         }
         try {
-            const area = el('textarea', { value: text, readOnly: true, style: { position: 'fixed', top: '-1000px', opacity: '0' } });
+            const area = el('textarea', { value: text, readOnly: true, className: 'clipboard-proxy', 'aria-hidden': 'true', tabIndex: -1 });
             document.body.append(area);
             area.select();
             const copied = document.execCommand('copy');
