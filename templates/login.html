@@ -3,43 +3,51 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
     <meta name="csrf-token" content="{{ csrf_token() }}">
-    <title>管理员登录 - Clash 订阅管理系统</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=20261118">
+    <title>登录 - ClashShare</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v=20261118b">
 </head>
 <body class="login-page">
-    <div class="login-container">
+    <main class="login-container">
         <div class="login-box">
-            <h1>🔐 管理员登录</h1>
-            <p class="subtitle">Clash Meta 订阅管理系统</p>
-            
+            <div class="login-brand">
+                <svg class="brand-logo brand-logo--lg" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+                    <rect width="32" height="32" rx="8" class="logo-bg"/>
+                    <circle cx="10" cy="11" r="3" class="logo-ink"/>
+                    <circle cx="22" cy="11" r="3" class="logo-ink"/>
+                    <circle cx="16" cy="22" r="3" class="logo-ink"/>
+                    <path d="M10 11h12M10 11l6 11M22 11l-6 11" class="logo-line" stroke-width="1.6" fill="none"/>
+                </svg>
+                <h1>登录 ClashShare</h1>
+                <p class="subtitle">Clash Meta 订阅管理后台</p>
+            </div>
+
             <form id="loginForm" novalidate>
                 <div class="form-group">
                     <label for="username">用户名</label>
                     <input type="text" id="username" name="username" autocomplete="username" required autofocus>
                 </div>
-                
+
                 <div class="form-group">
                     <label for="password">密码</label>
                     <input type="password" id="password" name="password" autocomplete="current-password" required>
                 </div>
-                
+
                 <div class="form-group checkbox-group">
                     <label>
                         <input type="checkbox" id="remember" name="remember">
-                        <span>记住我（7天）</span>
+                        <span>记住我（7 天）</span>
                     </label>
                 </div>
-                
+
                 <div id="errorMessage" class="error-message" role="alert" aria-live="assertive" hidden></div>
-                
+
                 <button type="submit" id="loginButton" class="btn btn-primary btn-block">登录</button>
             </form>
-            
         </div>
-    </div>
-    
-    <script src="{{ url_for('static', filename='js/login.js') }}?v=20261118"></script>
+    </main>
+
+    <script src="{{ url_for('static', filename='js/login.js') }}?v=20261118b"></script>
 </body>
 </html>
-
