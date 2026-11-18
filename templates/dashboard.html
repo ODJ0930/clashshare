@@ -511,12 +511,17 @@
                 <div class="form-group">
                     <label>总流量限制 GB</label>
                     <input type="number" id="editUserTrafficLimitGb" min="0" step="0.1" value="0">
-                    <small style="color: #666;">0 表示不限；已用流量保留在后台统计字段中。</small>
+                    <small style="color: #666;">0 表示不限。专属 3x-ui 客户端会按此总额停用，共享节点由对应代理后端计量。</small>
                 </div>
                 <div class="form-group">
-                    <label>自定义链接后缀（可选）</label>
-                    <input type="text" id="editUserCustomSlug" placeholder="例如: my-custom-link (留空使用系统生成)">
-                    <small style="color: #666;">只能包含字母、数字、下划线和中划线，设置后可使用更易记的订阅链接</small>
+                    <label for="editUserCustomSlug">自定义订阅后缀（可选）</label>
+                    <input type="text" id="editUserCustomSlug" maxlength="100" placeholder="填写自定义后缀"
+                        oninput="document.getElementById('editUserCustomSlugEnabled').checked = Boolean(this.value.trim())">
+                    <label>
+                        <input type="checkbox" id="editUserCustomSlugEnabled">
+                        使用自定义订阅链接
+                    </label>
+                    <small style="color: #666;">启用后，复制按钮会使用此后缀。保存新的后缀会使原自定义地址失效。持有链接即可下载订阅，请避免使用容易猜到的后缀。</small>
                 </div>
                 <div class="form-group">
                     <label>配置模板</label>
@@ -1195,7 +1200,7 @@
         </div>
     </div>
     
-    <script src="{{ url_for('static', filename='js/dashboard.js') }}?v=shadowrocket-subscription-20260717-1"></script>
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}?v=custom-subscription-links-3"></script>
     <script src="{{ url_for('static', filename='js/vendor/lucide.min.js') }}"></script>
     <script src="{{ url_for('static', filename='js/node-country.js') }}?v=20260928-2"></script>
     <script src="{{ url_for('static', filename='js/dashboard-presentation.js') }}?v=20260928-2"></script>

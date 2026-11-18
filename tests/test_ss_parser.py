@@ -1,6 +1,6 @@
 import base64
 import unittest
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from parsers import ProxyParser
 
@@ -85,6 +85,40 @@ class ShadowsocksParserTest(unittest.TestCase):
         node = ProxyParser.parse_proxy(self.share_url())
         self.assertEqual(ProxyParser.parse_proxy(ProxyParser.to_share_url(node)), node)
 
+    def test_obfs_export_uses_sip002_plugin_arguments(self):
+        for plugin in ('obfs', 'obfs-local', 'simple-obfs'):
+            with self.subTest(plugin=plugin):
+                node = {
+                    'name': 'HTTP obfs', 'type': 'ss', 'server': 'ss.example.test',
+                    'port': 10012, 'cipher': 'aes-128-gcm', 'password': 'test-password',
+                    'plugin': plugin,
+                    'plugin-opts': {'mode': 'http', 'host': 'obfs.example.test'},
+                }
+                url = ProxyParser.to_share_url(node)
+                parsed = urlsplit(url)
+                self.assertEqual(parsed.path, '/')
+                self.assertEqual(parse_qs(parsed.query)['plugin'], [
+                    'obfs-local;obfs=http;obfs-host=obfs.example.test'
+                ])
+                restored = ProxyParser.parse_proxy(url)
+                self.assertEqual(restored['plugin'], 'obfs')
+                self.assertEqual(restored['plugin-opts'], node['plugin-opts'])
+                self.assertEqual(restored['password'], node['password'])
+
+    def test_obfs_import_accepts_previously_exported_parameter_names(self):
+        for mode in ('http', 'tls'):
+            with self.subTest(mode=mode):
+                plugin = quote(f'obfs;mode={mode};host=obfs.example.test', safe='')
+                node = ProxyParser.parse_proxy(
+                    f'ss://aes-128-gcm:test-password@ss.example.test:10012?plugin={plugin}'
+                )
+                self.assertEqual(node['plugin-opts'], {'mode': mode, 'host': 'obfs.example.test'})
+
+    def test_obfs_standard_options_take_precedence_over_legacy_aliases(self):
+        plugin = quote('obfs-local;obfs=http;obfs-host=correct.test;mode=tls;host=old.test', safe='')
+        node = ProxyParser.parse_proxy(f'ss://aes-128-gcm:test@ss.example.test:10012/?plugin={plugin}')
+        self.assertEqual(node['plugin-opts'], {'mode': 'http', 'host': 'correct.test'})
+
     def test_invalid_links_are_rejected(self):
         for url in (
             'ss://not-base64@ss.example.test:443',
@@ -102,6 +136,65 @@ class ShadowsocksParserTest(unittest.TestCase):
 
 
 class ShadowsocksImportTest(unittest.TestCase):
+    def test_yaml_import_export_and_subscriptions_preserve_http_obfs(self):
+        from flask import Flask
+        import app as app_module
+        from models import db, Node, Subscription, User
+        import yaml
+
+        test_app = Flask(__name__)
+        test_app.config.update(TESTING=True, SECRET_KEY='obfs-test', SQLALCHEMY_DATABASE_URI='sqlite://')
+        db.init_app(test_app)
+        for rule in app_module.app.url_map.iter_rules():
+            if rule.endpoint != 'static':
+                test_app.add_url_rule(rule.rule, rule.endpoint,
+                                      app_module.app.view_functions[rule.endpoint], methods=rule.methods)
+
+        with test_app.app_context():
+            db.create_all()
+            app_module._subscription_cache.clear()
+            try:
+                with test_app.test_client() as client:
+                    with client.session_transaction() as session:
+                        session['admin_id'] = 1
+                    content = ('- {name: HTTP obfs, server: ss.example.test, port: 10012, '
+                               'type: ss, cipher: aes-128-gcm, password: test-password, '
+                               'plugin: obfs, plugin-opts: {mode: http, host: obfs.example.test}, udp: false}')
+                    response = client.post('/api/nodes', json={'url': content})
+                    self.assertEqual(response.status_code, 200)
+                    node_id = response.json['id']
+                    node = db.session.get(Node, node_id)
+                    expected_options = {'mode': 'http', 'host': 'obfs.example.test'}
+                    self.assertEqual(node.get_config()['plugin-opts'], expected_options)
+                    group = Subscription(name='obfs group', subscription_token='obfs-group', nodes=[node])
+                    user = User(username='obfs user', subscription_token='obfs-user', subscriptions=[group])
+                    db.session.add_all([group, user])
+                    db.session.commit()
+
+                    response = client.get(f'/api/nodes/{node_id}/export')
+                    self.assertEqual(response.status_code, 200)
+                    url = response.json['url']
+                    self.assertEqual(parse_qs(urlsplit(url).query)['plugin'], [
+                        'obfs-local;obfs=http;obfs-host=obfs.example.test'
+                    ])
+                    response = client.get('/sub/user/obfs-user/shadowrocket')
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(base64.b64decode(response.data).decode(), url)
+                    restored = ProxyParser.parse_proxy(url)
+                    self.assertEqual(restored['plugin-opts'], expected_options)
+                    self.assertEqual(restored['password'], 'test-password')
+
+                    response = client.get('/sub/subscription/obfs-group')
+                    self.assertEqual(response.status_code, 200)
+                    proxy = yaml.safe_load(response.data)['proxies'][0]
+                    self.assertEqual(proxy['plugin-opts'], expected_options)
+                    self.assertIs(proxy['udp'], False)
+            finally:
+                db.session.remove()
+                db.drop_all()
+                db.engine.dispose()
+                app_module._subscription_cache.clear()
+
     def test_import_saves_decoded_multikey_password(self):
         from flask import Flask
         from app import manage_nodes

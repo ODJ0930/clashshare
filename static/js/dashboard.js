@@ -186,6 +186,7 @@ async function loadSubscriptions() {
                 <td>${sub.created_at}</td>
                 <td class="action-buttons">
                     <button class="btn btn-primary btn-small" onclick="showManageSubscriptionNodesModal(${sub.id}, '${sub.name.replace(/'/g, "\\'")}')">📌 管理节点</button>
+                    <button class="btn btn-secondary btn-small" onclick="rotateSubscriptionLink('subscriptions', ${sub.id})">换链接</button>
                     <button class="btn btn-danger btn-small" onclick="deleteSubscription(${sub.id})">删除</button>
                 </td>
             `;
@@ -628,10 +629,11 @@ async function loadUsers() {
         tbody.innerHTML = '';
 
         users.forEach(user => {
-            const token = user.custom_slug || user.subscription_token;
+            const hasCustomLink = Boolean(user.custom_slug && user.custom_slug_enabled);
+            const token = hasCustomLink ? user.custom_slug : user.subscription_token;
             const subUrl = `${window.location.origin}/sub/user/${token}`;
             const shadowrocketSubUrl = `${subUrl}/shadowrocket`;
-            const isCustom = user.custom_slug ? '🔗' : '';
+            const linkTitle = hasCustomLink ? '自定义订阅链接' : '随机订阅链接';
             const templateName = user.template_name || '默认';
             const directNodeText = user.direct_node_count
                 ? `<br><small style="color: #7f8c8d;">直分 ${user.direct_node_count} 个</small>`
@@ -661,7 +663,7 @@ async function loadUsers() {
                 <td>
                     <div class="subscription-link-stack">
                         <div style="display: flex; align-items: center; gap: 8px;">
-                            <code class="url-display" style="flex: 1;" title="${user.custom_slug ? '自定义链接' : '系统生成链接'}">${isCustom}${escapeHtml(truncateUrl(subUrl, 40))}</code>
+                            <code class="url-display" style="flex: 1;" title="${linkTitle}">${escapeHtml(truncateUrl(subUrl, 40))}</code>
                             <button class="copy-btn" onclick="copyToClipboard('${escapeJs(subUrl)}')">📋 复制</button>
                         </div>
                         <div class="subscription-link-row">
@@ -675,7 +677,8 @@ async function loadUsers() {
                     <button class="btn btn-primary btn-small" onclick="showAssignSubscriptionsModal(${user.id}, '${escapeJs(user.username)}')">📌 管理订阅</button>
                     <button class="btn btn-info btn-small" onclick="showAssignUserNodesModal(${user.id}, '${escapeJs(user.username)}')">🌐 管理节点</button>
                     <button class="btn btn-secondary btn-small" onclick="showEditUserModal(${user.id})">✏️ 编辑</button>
-                    <button class="btn btn-secondary btn-small" onclick="toggleUserStatus(${user.id}, ${!user.enabled})">${user.enabled ? '禁用' : '启用'}</button>
+                    <button class="btn btn-secondary btn-small" onclick="toggleUserStatus(${user.id}, ${!user.enabled})">${user.enabled ? '停用订阅' : '启用订阅'}</button>
+                    <button class="btn btn-secondary btn-small" onclick="rotateSubscriptionLink('users', ${user.id})">换链接</button>
                     <button class="btn btn-danger btn-small" onclick="deleteUser(${user.id})">删除</button>
                 </td>
             `;
@@ -905,6 +908,7 @@ async function showEditUserModal(userId) {
         document.getElementById('editUserName').value = user.username;
         document.getElementById('editUserRemark').value = user.remark || '';
         document.getElementById('editUserCustomSlug').value = user.custom_slug || '';
+        document.getElementById('editUserCustomSlugEnabled').checked = Boolean(user.custom_slug_enabled);
         document.getElementById('editUserTrafficLimitGb').value = user.traffic_limit_gb || 0;
         
         // 填充模板下拉框
@@ -931,6 +935,7 @@ async function saveUserEdit() {
     const username = document.getElementById('editUserName').value.trim();
     const remark = document.getElementById('editUserRemark').value.trim();
     const customSlug = document.getElementById('editUserCustomSlug').value.trim();
+    const customSlugEnabled = document.getElementById('editUserCustomSlugEnabled').checked;
     const templateId = document.getElementById('editUserTemplate').value;
     const traffic_limit_gb = Number(document.getElementById('editUserTrafficLimitGb').value || 0);
     
@@ -939,6 +944,11 @@ async function saveUserEdit() {
         return;
     }
     
+    if (customSlugEnabled && !customSlug) {
+        alert('请填写自定义链接后缀');
+        return;
+    }
+
     // 验证自定义后缀格式
     if (customSlug && !/^[a-zA-Z0-9_-]+$/.test(customSlug)) {
         alert('自定义后缀只能包含字母、数字、下划线和中划线');
@@ -946,7 +956,11 @@ async function saveUserEdit() {
     }
     
     try {
-        const updateData = { username, remark, custom_slug: customSlug || null, traffic_limit_gb };
+        const updateData = {
+            username, remark, traffic_limit_gb,
+            custom_slug: customSlug || null,
+            custom_slug_enabled: customSlugEnabled
+        };
         if (templateId) {
             updateData.template_id = parseInt(templateId);
         }
@@ -970,7 +984,26 @@ async function saveUserEdit() {
     }
 }
 
+async function rotateSubscriptionLink(resource, id) {
+    if (!confirm('要更换订阅链接并撤销所有旧链接吗？客户端需要更新订阅地址。')) return;
+    try {
+        const response = await fetch(`/api/${resource}/${id}/regenerate-token`, { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || '更换订阅链接失败');
+        if (resource === 'users') {
+            await loadUsers();
+        } else {
+            const url = `${window.location.origin}/sub/subscription/${data.token}`;
+            await copyToClipboard(url);
+            await loadSubscriptions();
+        }
+    } catch (error) {
+        alert(error.message);
+    }
+}
+
 async function toggleUserStatus(id, enabled) {
+    if (!enabled && !confirm('停用后客户端无法再下载订阅，专属 3x-ui 客户端会在同步时停用。已经下载的共享节点需要在对应后端撤销。')) return;
     try {
         const response = await fetch(`/api/users/${id}`, {
             method: 'PUT',
@@ -1232,13 +1265,10 @@ function renderUserXuiClients(clients) {
         return;
     }
     container.innerHTML = clients.map(client => {
-        const inboundTotal = Number(client.inbound_total ?? client.traffic_limit ?? 0);
-        const inboundUsed = Number(client.inbound_used ?? client.traffic_used ?? 0);
-        const usage = `${formatBytes(inboundUsed)} / ${inboundTotal ? formatBytes(inboundTotal) : '不限'}`;
-        const expiryValue = userNodeDateTimeLocalFromMs(client.inbound_expiry_time ?? client.expiry_time);
-        const expiryText = userNodeExpiryLabel(client.inbound_expiry_time ?? client.expiry_time);
-        const resetValue = Number(client.inbound_reset || 0);
-        const resetText = userNodeResetLabel(resetValue);
+        const clientLimit = Number(client.traffic_limit || 0);
+        const usage = `${formatBytes(client.traffic_used || 0)} / ${clientLimit ? formatBytes(clientLimit) : '不限'}`;
+        const expiryValue = userNodeDateTimeLocalFromMs(client.expiry_time);
+        const expiryText = userNodeExpiryLabel(client.expiry_time);
         const statusBadge = client.last_error
             ? `<span class="badge badge-danger">${escapeHtml(client.last_error)}</span>`
             : `<span class="badge ${client.enabled ? 'badge-success' : 'badge-secondary'}">${client.enabled ? '启用' : '禁用'}</span>`;
@@ -1257,7 +1287,7 @@ function renderUserXuiClients(clients) {
                         ${onlineBadge}
                         ${inboundBadge}
                         <small>${escapeHtml(client.backend_name)} · ${escapeHtml(client.inbound_name)} · ${escapeHtml(String(client.inbound_protocol || '').toUpperCase())}</small>
-                        <small>${escapeHtml(client.client_email)} · 入站 ${escapeHtml(usage)} · ${escapeHtml(expiryText)} · ${escapeHtml(resetText)}</small>
+                        <small>${escapeHtml(client.client_email)} · ${escapeHtml(usage)} · ${escapeHtml(expiryText)}</small>
                     </span>
                 </div>
                 <div class="user-node-fields">
@@ -1266,21 +1296,12 @@ function renderUserXuiClients(clients) {
                         <input type="text" class="user-xui-display-name" value="${escapeHtml(client.display_name || '')}">
                     </label>
                     <label>
-                        <span>入站总流量 GB</span>
-                        <input type="number" min="0" step="0.1" class="user-node-limit" value="${client.inbound_total_gb ?? client.traffic_limit_gb ?? 0}">
+                        <span>客户端流量上限 GB</span>
+                        <input type="number" min="0" step="0.1" class="user-node-limit" value="${client.traffic_limit_gb ?? 0}">
                     </label>
                     <label>
-                        <span>入站到期</span>
+                        <span>客户端到期</span>
                         <input type="datetime-local" class="user-node-expiry" value="${expiryValue}">
-                    </label>
-                    <label>
-                        <span>流量重置</span>
-                        <select class="user-node-reset">
-                            <option value="0" ${resetValue === 0 ? 'selected' : ''}>从不</option>
-                            <option value="1" ${resetValue === 1 ? 'selected' : ''}>每日</option>
-                            <option value="2" ${resetValue === 2 ? 'selected' : ''}>每周</option>
-                            <option value="3" ${resetValue === 3 ? 'selected' : ''}>每月</option>
-                        </select>
                     </label>
                     <label>
                         <span>IP 限制</span>
@@ -1292,12 +1313,12 @@ function renderUserXuiClients(clients) {
                     </label>
                     <label class="user-xui-enable-line">
                         <span>启用</span>
-                        <input type="checkbox" class="user-xui-enable" ${client.enabled ? 'checked' : ''}>
+                        <input type="checkbox" class="user-xui-enable" ${client.desired_enabled ? 'checked' : ''}>
                     </label>
                 </div>
                 <div class="user-node-create-footer">
                     <button class="btn btn-secondary btn-small" type="button" data-user-xui-save-button="${client.id}" onclick="updateUserXuiClient(${client.id})">保存到 3x-ui</button>
-                    <button class="btn btn-danger btn-small" type="button" onclick="deleteUserXuiClient(${client.id})">删除远端</button>
+                    <button class="btn btn-danger btn-small" type="button" onclick="deleteUserXuiClient(${client.id})">删除客户端</button>
                 </div>
             </div>
         `;
@@ -1666,7 +1687,6 @@ async function updateUserXuiClient(clientId) {
             body: JSON.stringify({
                 total_gb: trafficLimitGb,
                 expiry_time: userNodeMsFromDateTimeLocal(card.querySelector('.user-node-expiry')?.value || ''),
-                reset: Number(card.querySelector('.user-node-reset')?.value || 0),
                 limit_ip: limitIp,
                 comment: card.querySelector('.user-xui-comment')?.value.trim() || '',
                 display_name: card.querySelector('.user-xui-display-name')?.value.trim() || '',
@@ -1699,7 +1719,7 @@ async function updateUserXuiClient(clientId) {
 
 async function deleteUserXuiClient(clientId) {
     if (!currentUserId) return;
-    if (!confirm('确认删除这个 3x-ui 入站节点及其客户端吗？')) return;
+    if (!confirm('确认从 3x-ui 删除这个用户的客户端吗？')) return;
     try {
         const response = await fetch(`/api/users/${currentUserId}/xui-clients/${clientId}`, { method: 'DELETE' });
         const data = await response.json();
@@ -6071,7 +6091,7 @@ async function batchCreateRelayNodes() {
             const dialerConfig = {
                 name: nodeName,
                 backNodeId: backNode.id,
-                frontNodeName: frontNode.name,
+                frontNodeId: frontNode.id,
                 enableUdp: enableUdp
             };
             

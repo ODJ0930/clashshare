@@ -1,14 +1,13 @@
 import base64
 import json
-import shutil
 import unittest
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import patch
 
 import yaml
 
-from app import app, db, _subscription_cache
+from app import db, _subscription_cache
+from test_support import isolated_app
 from models import Node, Subscription, User, UserXuiClient, XuiConfig
 
 
@@ -66,31 +65,11 @@ def inbound_payload(remark='quick-node', port=31001, protocol='vless', network='
 
 
 class UserXuiClientsTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        app.config.update(TESTING=True)
-        cls.db_path = Path(app.instance_path) / 'clash_manager.db'
-        cls.backup_path = cls.db_path.with_suffix('.db.test-backup')
-        cls.db_existed = cls.db_path.exists()
-        if cls.db_existed:
-            shutil.copy2(cls.db_path, cls.backup_path)
-
-    @classmethod
-    def tearDownClass(cls):
-        with app.app_context():
-            db.session.remove()
-            db.engine.dispose()
-        if cls.db_existed:
-            shutil.copy2(cls.backup_path, cls.db_path)
-            cls.backup_path.unlink(missing_ok=True)
-        else:
-            cls.db_path.unlink(missing_ok=True)
-
     def setUp(self):
-        with app.app_context():
+        self.app = isolated_app()
+        with self.app.app_context():
             _subscription_cache.clear()
             db.session.remove()
-            db.drop_all()
             db.create_all()
             self.backend = XuiConfig(
                 name='test-backend',
@@ -110,7 +89,7 @@ class UserXuiClientsTest(unittest.TestCase):
             self.user_id = self.user.id
 
     def tearDown(self):
-        with app.app_context():
+        with self.app.app_context():
             db.session.remove()
 
     def test_load_user_xui_clients_can_skip_remote_inbounds_for_fast_modal_open(self):
@@ -120,7 +99,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'inboundIds': [101],
             'enable': True
         }
-        with app.app_context():
+        with self.app.app_context():
             db.session.add(UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -136,7 +115,7 @@ class UserXuiClientsTest(unittest.TestCase):
         def fake_xui_request(*_args, **_kwargs):
             raise AssertionError('remote 3x-ui should not be called for cached modal open')
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.get(f'/api/users/{self.user_id}/xui-clients?sync=0&include_inbounds=0')
@@ -152,7 +131,7 @@ class UserXuiClientsTest(unittest.TestCase):
             session['admin_id'] = 1
 
     def attach_subscription_nodes(self, configs):
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             subscription = Subscription(
                 name='test-subscription',
@@ -203,7 +182,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'msg': 'ok'}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients', json={
@@ -221,12 +200,11 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(created[1]['inboundIds'], [102])
         self.assertTrue(created[0]['client']['email'].endswith(f'-u{self.user_id}-in101'))
         self.assertIn('id', created[0]['client'])
-        self.assertNotIn('totalGB', created[0]['client'])
-        self.assertNotIn('expiryTime', created[0]['client'])
-        self.assertEqual(updated_inbounds[0][1]['total'], 1024 * 1024 * 1024)
-        self.assertEqual(updated_inbounds[0][1]['expiryTime'], 1893456000000)
+        self.assertEqual(created[0]['client']['totalGB'], 1024 * 1024 * 1024)
+        self.assertEqual(created[0]['client']['expiryTime'], 1893456000000)
+        self.assertFalse(updated_inbounds)
 
-        with app.app_context():
+        with self.app.app_context():
             mappings = UserXuiClient.query.order_by(UserXuiClient.inbound_id).all()
             self.assertEqual(len(mappings), 2)
             self.assertEqual(mappings[0].traffic_used, 11)
@@ -234,7 +212,7 @@ class UserXuiClientsTest(unittest.TestCase):
             self.assertEqual(mappings[0].traffic_limit, 1024 * 1024 * 1024)
 
     def test_delete_remote_success_removes_local_mapping(self):
-        with app.app_context():
+        with self.app.app_context():
             other_user = User(username='小李', subscription_token='other-token', enabled=True)
             db.session.add(other_user)
             db.session.flush()
@@ -261,19 +239,19 @@ class UserXuiClientsTest(unittest.TestCase):
             calls.append((method, path, config_id))
             return {'success': True}
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.delete(f'/api/users/{self.user_id}/xui-clients/{mapping_id}')
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(calls[0][1], '/panel/api/inbounds/del/101')
-        with app.app_context():
+        self.assertEqual(calls, [('POST', '/panel/api/clients/del/user-u1-in101', self.backend_id)])
+        with self.app.app_context():
             self.assertIsNone(UserXuiClient.query.get(mapping_id))
-            self.assertIsNone(UserXuiClient.query.get(other_mapping_id))
+            self.assertIsNotNone(UserXuiClient.query.get(other_mapping_id))
 
     def test_delete_remote_failure_keeps_local_mapping(self):
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -288,17 +266,17 @@ class UserXuiClientsTest(unittest.TestCase):
             from app import XuiApiError
             raise XuiApiError('remote failed', 400)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.delete(f'/api/users/{self.user_id}/xui-clients/{mapping_id}')
 
         self.assertEqual(response.status_code, 400)
-        with app.app_context():
+        with self.app.app_context():
             self.assertIsNotNone(UserXuiClient.query.get(mapping_id))
 
     def test_global_inbound_delete_removes_user_mapping_cache(self):
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -315,7 +293,7 @@ class UserXuiClientsTest(unittest.TestCase):
             calls.append((method, path, config_id))
             return {'success': True, 'msg': 'deleted'}
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.delete(f'/api/xui/inbounds/101?backend_id={self.backend_id}')
@@ -323,7 +301,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(calls[0][1], '/panel/api/inbounds/del/101')
         self.assertEqual(response.get_json()['deleted_mappings'], 1)
-        with app.app_context():
+        with self.app.app_context():
             self.assertIsNone(UserXuiClient.query.get(mapping_id))
 
     def test_update_client_limit_uses_string_uuid_when_remote_get_returns_numeric_id(self):
@@ -334,7 +312,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': client_email,
             'id': client_uuid
         }]
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -384,7 +362,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'obj': []}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.put(f'/api/users/{self.user_id}/xui-clients/{mapping_id}', json={
@@ -397,9 +375,9 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(updated_payloads[0]['id'], client_uuid)
         self.assertNotIn('traffic', updated_payloads[0])
         self.assertNotIn('inboundIds', updated_payloads[0])
-        self.assertNotIn('totalGB', updated_payloads[0])
-        self.assertNotIn('expiryTime', updated_payloads[0])
-        self.assertEqual(updated_inbounds[0]['total'], 2 * 1024 * 1024 * 1024)
+        self.assertEqual(updated_payloads[0]['totalGB'], 2 * 1024 * 1024 * 1024)
+        self.assertEqual(updated_payloads[0]['expiryTime'], 0)
+        self.assertFalse(updated_inbounds)
 
     def test_update_client_limit_uses_remote_inbound_uuid_when_local_snapshot_is_stale(self):
         client_email = 'user-u1-in101'
@@ -410,7 +388,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': client_email,
             'id': client_uuid
         }]
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -460,7 +438,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'obj': []}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.put(f'/api/users/{self.user_id}/xui-clients/{mapping_id}', json={
@@ -471,10 +449,10 @@ class UserXuiClientsTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(updated_payloads[0]['id'], client_uuid)
-        self.assertNotIn('totalGB', updated_payloads[0])
-        self.assertEqual(updated_inbounds[0]['total'], 5 * 1024 * 1024 * 1024)
+        self.assertEqual(updated_payloads[0]['totalGB'], 5 * 1024 * 1024 * 1024)
+        self.assertFalse(updated_inbounds)
 
-    def test_update_inbound_limit_fetches_full_inbound_when_options_are_sparse(self):
+    def test_client_update_handles_sparse_inbound_without_writing_inbound_limits(self):
         client_email = 'user-u1-in101'
         client_uuid = '00000000-0000-4000-8000-000000000789'
         sparse_inbound = inbound(101)
@@ -484,7 +462,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': client_email,
             'id': client_uuid
         }]
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -509,7 +487,7 @@ class UserXuiClientsTest(unittest.TestCase):
             if path == '/panel/api/inbounds/get/101':
                 return {'success': True, 'obj': full_inbound}
             if path == '/panel/api/clients/update/user-u1-in101':
-                self.assertNotIn('totalGB', json_body)
+                self.assertEqual(json_body['totalGB'], 3 * 1024 * 1024 * 1024)
                 return {'success': True, 'msg': 'ok'}
             if path == '/panel/api/inbounds/update/101':
                 updated_inbounds.append(json_body)
@@ -522,7 +500,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'obj': []}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.put(f'/api/users/{self.user_id}/xui-clients/{mapping_id}', json={
@@ -532,9 +510,8 @@ class UserXuiClientsTest(unittest.TestCase):
                 })
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-        self.assertEqual(updated_inbounds[0]['enable'], True)
-        self.assertEqual(updated_inbounds[0]['total'], 3 * 1024 * 1024 * 1024)
-        with app.app_context():
+        self.assertFalse(updated_inbounds)
+        with self.app.app_context():
             self.assertEqual(UserXuiClient.query.get(mapping_id).traffic_limit, 3 * 1024 * 1024 * 1024)
 
     def test_user_subscription_includes_xui_proxy_and_userinfo(self):
@@ -552,7 +529,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'traffic': {'up': 5, 'down': 7},
             'enable': True
         }
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -572,7 +549,7 @@ class UserXuiClientsTest(unittest.TestCase):
             db.session.add(mapping)
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get('/sub/user/user-token')
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
@@ -612,7 +589,7 @@ class UserXuiClientsTest(unittest.TestCase):
         ])
 
         path = '/sub/user/user-token/shadowrocket'
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get(path)
             not_modified = client.get(path, headers={'If-None-Match': response.headers.get('ETag')})
             clash_response = client.get('/sub/user/user-token')
@@ -647,33 +624,34 @@ class UserXuiClientsTest(unittest.TestCase):
             'port': 443,
             'uuid': '00000000-0000-4000-8000-000000000010'
         }])
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             user.custom_slug = 'custom-user'
+            user.legacy_slug_enabled = True
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             custom_response = client.get('/sub/user/custom-user/shadowrocket')
             invalid_response = client.get('/sub/user/missing-token/shadowrocket')
 
         self.assertEqual(custom_response.status_code, 200)
         self.assertEqual(invalid_response.status_code, 404)
 
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             user.enabled = False
             db.session.commit()
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             disabled_response = client.get('/sub/user/custom-user/shadowrocket')
         self.assertEqual(disabled_response.status_code, 404)
 
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             user.enabled = True
             user.traffic_limit = 1
             user.traffic_used = 2
             db.session.commit()
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             limited_response = client.get('/sub/user/custom-user/shadowrocket')
         self.assertEqual(limited_response.status_code, 403)
 
@@ -693,7 +671,7 @@ class UserXuiClientsTest(unittest.TestCase):
             },
         ])
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get('/sub/user/user-token/shadowrocket')
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
@@ -704,7 +682,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(response.headers['X-Shadowrocket-Skipped-Count'], '1')
 
     def test_shadowrocket_subscription_reports_empty_and_all_incompatible(self):
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             empty_response = client.get('/sub/user/user-token/shadowrocket')
         self.assertEqual(empty_response.status_code, 404)
         self.assertEqual(empty_response.get_data(as_text=True), 'No nodes available')
@@ -714,7 +692,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'type': 'relay',
             'proxies': ['front-node', 'back-node']
         }])
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             incompatible_response = client.get('/sub/user/user-token/shadowrocket')
         self.assertEqual(incompatible_response.status_code, 404)
         self.assertEqual(
@@ -729,7 +707,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': 'user-u1-in101',
             'id': '00000000-0000-4000-8000-000000000001'
         }]
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             user.traffic_limit = 2 * 1024 * 1024 * 1024
             db.session.add(UserXuiClient(
@@ -747,7 +725,7 @@ class UserXuiClientsTest(unittest.TestCase):
             ))
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             response = client.get('/api/users')
 
@@ -762,7 +740,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': 'user-u1-in101',
             'id': '00000000-0000-4000-8000-000000000001'
         }]
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -781,7 +759,7 @@ class UserXuiClientsTest(unittest.TestCase):
         def fake_xui_request(*_args, **_kwargs):
             raise AssertionError('subscription endpoint override must be local-only')
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.put(
@@ -798,12 +776,12 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(data['client']['subscription_port'], 443)
         self.assertEqual(data['client']['subscription_effective_host'], 'forward.example.test')
         self.assertEqual(data['client']['subscription_effective_port'], 443)
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient.query.get(mapping_id)
             self.assertEqual(mapping.subscription_host, 'forward.example.test')
             self.assertEqual(mapping.subscription_port, 443)
 
-    def test_user_subscription_uses_endpoint_override_but_keeps_inbound_stats(self):
+    def test_user_subscription_uses_endpoint_override_and_keeps_client_stats(self):
         raw_inbound = inbound(101)
         raw_inbound['port'] = 24101
         raw_inbound['settings']['clients'] = [{
@@ -818,7 +796,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'traffic': {'up': 11, 'down': 13},
             'enable': True
         }
-        with app.app_context():
+        with self.app.app_context():
             db.session.add(UserXuiClient(
                 user_id=self.user_id,
                 backend_id=self.backend_id,
@@ -828,6 +806,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 client_email='user-u1-in101',
                 display_name='forwarded-node',
                 enabled=True,
+                traffic_up=11, traffic_down=13, traffic_used=24,
                 subscription_host='forward.example.test',
                 subscription_port=443,
                 raw_inbound=json.dumps(raw_inbound),
@@ -836,7 +815,7 @@ class UserXuiClientsTest(unittest.TestCase):
             ))
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client, patch('app._xui_request', side_effect=AssertionError):
             response = client.get('/sub/user/user-token')
             shadowrocket_response = client.get('/sub/user/user-token/shadowrocket')
 
@@ -866,7 +845,7 @@ class UserXuiClientsTest(unittest.TestCase):
             'email': 'user-u1-in101',
             'id': '00000000-0000-4000-8000-000000000001'
         }]
-        with app.app_context():
+        with self.app.app_context():
             user = User.query.get(self.user_id)
             user.traffic_limit = 10
             db.session.add(UserXuiClient(
@@ -884,7 +863,7 @@ class UserXuiClientsTest(unittest.TestCase):
             ))
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get('/sub/user/user-token')
 
         self.assertEqual(response.status_code, 403)
@@ -903,13 +882,14 @@ class UserXuiClientsTest(unittest.TestCase):
                 client_email=email,
                 display_name=f'node-{inbound_id}',
                 enabled=True,
+                traffic_up=5, traffic_down=7, traffic_used=12,
                 raw_inbound=json.dumps(raw_inbound),
                 raw_client=json.dumps(raw_inbound['settings']['clients'][0]),
                 last_sync_at=datetime.utcnow()
             )
             db.session.add(mapping)
 
-        with app.app_context():
+        with self.app.app_context():
             add_mapping(201, 'user-u1-in201', '00000000-0000-4000-8000-000000000201',
                         up=1, down=2, total=100)
             add_mapping(202, 'user-u1-in202', '00000000-0000-4000-8000-000000000202',
@@ -920,14 +900,43 @@ class UserXuiClientsTest(unittest.TestCase):
                         up=70, down=30, total=100)
             db.session.commit()
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             response = client.get('/sub/user/user-token')
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         body = yaml.safe_load(response.data.decode('utf-8'))
         proxies = body.get('proxies') or []
         self.assertEqual([proxy['name'] for proxy in proxies], ['node-201'])
-        self.assertIn('upload=1; download=2; total=0', response.headers['Subscription-Userinfo'])
+        self.assertIn('upload=20; download=28; total=0', response.headers['Subscription-Userinfo'])
+
+    def test_background_sync_disables_only_the_over_quota_users_client(self):
+        from app import _refresh_managed_clients
+        with self.app.app_context():
+            user = db.session.get(User, self.user_id)
+            user.traffic_limit = 5
+            other = User(username='other', subscription_token='other-token')
+            db.session.add(other)
+            db.session.flush()
+            db.session.add_all([
+                UserXuiClient(user_id=user.id, backend_id=self.backend_id, inbound_id=101,
+                              client_email='own', desired_enabled=True),
+                UserXuiClient(user_id=other.id, backend_id=self.backend_id, inbound_id=101,
+                              client_email='other', desired_enabled=True)
+            ])
+            db.session.commit()
+            from app import _normalize_xui_client, _normalize_xui_inbound
+            remote_inbound = _normalize_xui_inbound(inbound(101))
+            remote_clients = {name: _normalize_xui_client({
+                'email': name, 'enable': True, 'inboundIds': [101], 'traffic': {'up': 5, 'down': 1}
+            }) for name in ('own', 'other')}
+            with patch('app._xui_fetch_client_state', return_value=({101: remote_inbound}, remote_clients)) as fetch, \
+                    patch('app._xui_request', return_value={'success': True}) as send:
+                _refresh_managed_clients()
+                fetch.assert_called_once_with(self.backend_id)
+                send.assert_called_once_with('POST', '/panel/api/clients/bulkDisable',
+                                             json_body={'emails': ['own']}, config_id=self.backend_id)
+            self.assertFalse(UserXuiClient.query.filter_by(client_email='own').one().enabled)
+            self.assertTrue(UserXuiClient.query.filter_by(client_email='other').one().enabled)
 
     def test_rejects_unsupported_inbound_before_remote_create(self):
         def fake_xui_request(method, path, json_body=None, config_id=None, **_kwargs):
@@ -941,7 +950,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 raise AssertionError('remote add should not be called')
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients', json={
@@ -950,7 +959,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 })
 
         self.assertEqual(response.status_code, 400)
-        with app.app_context():
+        with self.app.app_context():
             self.assertEqual(UserXuiClient.query.count(), 0)
 
     def test_create_inbound_for_user_uses_returned_inbound_id(self):
@@ -987,7 +996,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'msg': 'ok'}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients/create-inbound', json={
@@ -1005,16 +1014,16 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(created_clients[0]['inboundIds'], [201])
         self.assertTrue(created_clients[0]['client']['email'].endswith(f'-u{self.user_id}-in201'))
         self.assertIn('id', created_clients[0]['client'])
-        self.assertNotIn('totalGB', created_clients[0]['client'])
-        self.assertNotIn('expiryTime', created_clients[0]['client'])
+        self.assertEqual(created_clients[0]['client']['totalGB'], 1024 * 1024 * 1024)
+        self.assertEqual(created_clients[0]['client']['expiryTime'], 1893456000000)
         self.assertEqual(remote_inbounds[0]['total'], 2 * 1024 * 1024 * 1024)
         self.assertEqual(remote_inbounds[0]['expiryTime'], 1893456000000)
         self.assertEqual(remote_inbounds[0]['reset'], 3)
-        with app.app_context():
+        with self.app.app_context():
             mapping = UserXuiClient.query.one()
             self.assertEqual(mapping.inbound_id, 201)
             self.assertEqual(mapping.traffic_used, 5)
-            self.assertEqual(mapping.traffic_limit, 2 * 1024 * 1024 * 1024)
+            self.assertEqual(mapping.traffic_limit, 1024 * 1024 * 1024)
             self.assertEqual(mapping.comment, 'created-from-user-modal')
 
     def test_create_inbound_for_user_finds_new_inbound_by_diff(self):
@@ -1046,7 +1055,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True, 'msg': 'ok'}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients/create-inbound', json={
@@ -1057,7 +1066,7 @@ class UserXuiClientsTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(created_clients[0]['inboundIds'], [202])
-        with app.app_context():
+        with self.app.app_context():
             self.assertEqual(UserXuiClient.query.one().inbound_id, 202)
 
     def test_create_inbound_for_user_cleans_up_inbound_when_client_create_fails(self):
@@ -1088,7 +1097,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 return {'success': True}
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients/create-inbound', json={
@@ -1100,7 +1109,7 @@ class UserXuiClientsTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn(('POST', '/panel/api/inbounds/del/203'), calls)
         self.assertEqual(remote_inbounds, [])
-        with app.app_context():
+        with self.app.app_context():
             self.assertEqual(UserXuiClient.query.count(), 0)
 
     def test_create_inbound_for_user_rejects_unsupported_protocol_or_network_before_remote_create(self):
@@ -1114,7 +1123,7 @@ class UserXuiClientsTest(unittest.TestCase):
 
         for payload in cases:
             with self.subTest(payload=payload['remark']):
-                with app.test_client() as client:
+                with self.app.test_client() as client:
                     self.login(client)
                     with patch('app._xui_request', side_effect=fake_xui_request):
                         response = client.post(f'/api/users/{self.user_id}/xui-clients/create-inbound', json={
@@ -1124,7 +1133,7 @@ class UserXuiClientsTest(unittest.TestCase):
                         })
 
                 self.assertEqual(response.status_code, 400)
-                with app.app_context():
+                with self.app.app_context():
                     self.assertEqual(UserXuiClient.query.count(), 0)
 
     def test_create_inbound_for_user_rejects_port_conflict_before_remote_create(self):
@@ -1138,7 +1147,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 raise AssertionError('remote add should not happen')
             raise AssertionError(path)
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             with patch('app._xui_request', side_effect=fake_xui_request):
                 response = client.post(f'/api/users/{self.user_id}/xui-clients/create-inbound', json={
@@ -1148,7 +1157,7 @@ class UserXuiClientsTest(unittest.TestCase):
                 })
 
         self.assertEqual(response.status_code, 400)
-        with app.app_context():
+        with self.app.app_context():
             self.assertEqual(UserXuiClient.query.count(), 0)
 
 

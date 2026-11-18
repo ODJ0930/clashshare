@@ -17,7 +17,7 @@ INSTALL_DIR="/opt/clashshare"
 SERVICE_NAME="clashshare"
 DEFAULT_PORT=5000
 GITHUB_REPO="https://github.com/ODJ0930/clashshare.git"
-PYTHON_MIN_VERSION="3.8"
+PYTHON_MIN_VERSION="3.10"
 
 # 打印带颜色的消息
 print_info() {
@@ -78,7 +78,7 @@ check_python() {
         print_info "检测到 Python 版本: $PYTHON_VERSION"
         
         # 检查Python版本是否满足最低要求
-        if python3 -c "import sys; exit(0 if sys.version_info >= (3, 8) else 1)"; then
+        if python3 -c "import sys; exit(0 if sys.version_info >= (3, 10) else 1)"; then
             return 0
         else
             print_warning "Python 版本过低，需要 $PYTHON_MIN_VERSION 或更高版本"
@@ -116,7 +116,7 @@ install_dependencies() {
     case $OS in
         ubuntu|debian)
             apt-get update
-            apt-get install -y python3 python3-pip git curl wget
+            apt-get install -y python3 python3-pip python3-venv git curl wget
             ;;
         centos|rhel|fedora)
             yum install -y python3 python3-pip git curl wget
@@ -168,49 +168,28 @@ check_and_install_dependencies() {
 
 # 下载/更新项目文件
 download_project() {
-    print_info "正在下载/更新项目文件..."
-    
-    if [[ -d "$INSTALL_DIR" ]]; then
-        print_info "检测到已存在的安装目录，正在更新..."
-        cd "$INSTALL_DIR"
-        
-        # 备份配置文件
-        if [[ -f "clash_manager.db" ]]; then
-            print_info "备份数据库..."
-            cp clash_manager.db clash_manager.db.backup.$(date +%Y%m%d_%H%M%S)
-        fi
-        
-        # 更新代码
-        git fetch origin
-        git reset --hard origin/main
-        print_success "项目更新完成"
-    else
-        print_info "正在克隆项目..."
+    if [[ -d "$INSTALL_DIR/.git" ]]; then
+        git -C "$INSTALL_DIR" pull --ff-only
+    elif [[ ! -e "$INSTALL_DIR" ]]; then
         git clone "$GITHUB_REPO" "$INSTALL_DIR"
-        cd "$INSTALL_DIR"
-        print_success "项目下载完成"
+    else
+        print_error "安装目录不是 Git 工作副本，请从原安装渠道升级。"
+        return 1
     fi
 }
 
-# 安装Python依赖
-install_python_dependencies() {
-    print_info "正在安装Python依赖..."
-    cd "$INSTALL_DIR"
-    
-    if [[ -f "requirements.txt" ]]; then
-        # 尝试正常安装
-        if pip3 install -r requirements.txt 2>/dev/null; then
-            print_success "Python依赖安装完成"
-        else
-            # 如果失败，尝试使用 --break-system-packages（Debian 12+, Ubuntu 23.04+）
-            print_warning "检测到系统包管理限制，使用 --break-system-packages 参数"
-            pip3 install -r requirements.txt --break-system-packages
-            print_success "Python依赖安装完成"
-        fi
-    else
-        print_error "未找到 requirements.txt 文件"
-        exit 1
+backup_database() {
+    local destination=$1
+    local database
+    database=$(python3 "$INSTALL_DIR/storage.py") || return 1
+    if [[ -f "$database" ]]; then
+        python3 "$INSTALL_DIR/storage.py" --backup "$destination"
     fi
+}
+
+install_python_dependencies() {
+    python3 -m venv "$INSTALL_DIR/.venv" &&
+        "$INSTALL_DIR/.venv/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
 }
 
 # 设置端口
@@ -242,30 +221,91 @@ setup_port() {
 # 创建systemd服务
 create_systemd_service() {
     local port=$1
-    
-    print_info "创建systemd服务..."
-    
-    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+    local database
+    database=$(python3 "$INSTALL_DIR/storage.py") || return 1
+    if ! id "$SERVICE_NAME" >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "$INSTALL_DIR/instance" --shell /usr/sbin/nologin "$SERVICE_NAME" || return 1
+    fi
+    install -d -o "$SERVICE_NAME" -g "$SERVICE_NAME" -m 700 "$INSTALL_DIR/instance" || return 1
+    install -d -m 700 "/etc/$SERVICE_NAME" || return 1
+    if [[ ! -f "/etc/$SERVICE_NAME/environment" ]]; then
+        (umask 077
+         python3 -c 'import secrets; print("SECRET_KEY=" + secrets.token_hex(32))' > "/etc/$SERVICE_NAME/environment"
+        ) || return 1
+    fi
+    if [[ "$database" == "$INSTALL_DIR/clash_manager.db" ]]; then
+        # Preserve the old file for rollback while moving the service to its writable data directory.
+        backup_database "$INSTALL_DIR/instance/clash_manager.db" || return 1
+    fi
+    if [[ -f "$INSTALL_DIR/instance/clash_manager.db" ]]; then
+        chown "$SERVICE_NAME:$SERVICE_NAME" "$INSTALL_DIR/instance/clash_manager.db" || return 1
+        chmod 600 "$INSTALL_DIR/instance/clash_manager.db" || return 1
+    fi
+
+    cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
 [Unit]
 Description=Clash Subscription Manager
 After=network.target
 
 [Service]
 Type=simple
-User=root
+User=$SERVICE_NAME
+Group=$SERVICE_NAME
 WorkingDirectory=$INSTALL_DIR
 Environment="PORT=$port"
-ExecStart=/usr/bin/python3 $INSTALL_DIR/app.py
-Restart=always
-RestartSec=10
+Environment="PYTHONDONTWRITEBYTECODE=1"
+EnvironmentFile=/etc/$SERVICE_NAME/environment
+ExecStart=$INSTALL_DIR/.venv/bin/python $INSTALL_DIR/app.py serve
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=$INSTALL_DIR/instance
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
+    cat > "/etc/systemd/system/$SERVICE_NAME-sync.service" <<EOF
+[Unit]
+Description=Refresh ClashShare 3x-ui clients
+After=$SERVICE_NAME.service
+Requisite=$SERVICE_NAME.service
 
-    systemctl daemon-reload
-    systemctl enable ${SERVICE_NAME}
-    print_success "systemd服务创建完成"
+[Service]
+Type=oneshot
+User=$SERVICE_NAME
+Group=$SERVICE_NAME
+WorkingDirectory=$INSTALL_DIR
+Environment="PYTHONDONTWRITEBYTECODE=1"
+EnvironmentFile=/etc/$SERVICE_NAME/environment
+ExecStart=$INSTALL_DIR/.venv/bin/python $INSTALL_DIR/app.py sync-xui
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=$INSTALL_DIR/instance
+TimeoutStartSec=120
+EOF
+    cat > "/etc/systemd/system/$SERVICE_NAME-sync.timer" <<EOF
+[Unit]
+Description=Refresh ClashShare 3x-ui clients periodically
+PartOf=$SERVICE_NAME.service
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=$SERVICE_NAME.service
+EOF
+
+    systemctl daemon-reload &&
+        systemctl enable "$SERVICE_NAME.service" "$SERVICE_NAME-sync.timer"
 }
 
 # 创建全局管理命令
@@ -321,66 +361,10 @@ stop_service() {
 
 # 重置管理员密码
 reset_admin_password() {
-    cd "$INSTALL_DIR"
-    
-    print_info "重置管理员账号密码"
-    echo
-    read -p "请输入新的管理员用户名 [默认: admin]: " new_username
-    read -s -p "请输入新的管理员密码 [默认: admin123]: " new_password
-    echo
-    
-    if [[ -z "$new_username" ]]; then
-        new_username="admin"
-    fi
-    
-    if [[ -z "$new_password" ]]; then
-        new_password="admin123"
-    fi
-    
-    # 停止服务
-    stop_service
-    
-    # 备份数据库
-    if [[ -f "clash_manager.db" ]]; then
-        cp clash_manager.db clash_manager.db.backup.$(date +%Y%m%d_%H%M%S)
-    fi
-    
-    # 创建Python脚本来重置密码
-    cat > /tmp/reset_admin.py <<EOF
-import sys
-sys.path.insert(0, '$INSTALL_DIR')
-
-from app import app, db
-from models import Admin
-
-with app.app_context():
-    # 删除所有管理员
-    Admin.query.delete()
-    
-    # 创建新管理员
-    admin = Admin(username='$new_username')
-    admin.set_password('$new_password')
-    db.session.add(admin)
-    db.session.commit()
-    
-    print('✅ 管理员密码重置成功')
-    print(f'用户名: $new_username')
-    print(f'密码: $new_password')
-EOF
-
-    # 执行Python脚本
-    python3 /tmp/reset_admin.py
-    rm -f /tmp/reset_admin.py
-    
-    print_success "管理员密码已重置"
-    print_info "用户名: $new_username"
-    print_info "密码: $new_password"
-    
-    # 重启服务
-    start_service
+    backup_database "/root/clashshare-admin-$(date -u +%Y%m%dT%H%M%S).db" || return 1
+    runuser -u "$SERVICE_NAME" -- "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/app.py" admin-reset
 }
 
-# 安装主函数
 install_main() {
     show_banner
     print_info "开始安装 Clash 订阅管理系统..."
@@ -390,35 +374,26 @@ install_main() {
     check_and_install_dependencies
     
     # 下载项目
-    download_project
+    download_project || return 1
     
     # 安装Python依赖
-    install_python_dependencies
+    install_python_dependencies || return 1
     
     # 设置端口
     port=$(setup_port)
     
-    # 初始化数据库（如果是新安装）
-    if [[ ! -f "$INSTALL_DIR/clash_manager.db" ]]; then
-        print_info "初始化数据库..."
-        cd "$INSTALL_DIR"
-        python3 -c "from app import init_db; init_db()" || true
+    create_systemd_service "$port" || return 1
+    if [[ ! -f "$INSTALL_DIR/instance/clash_manager.db" ]]; then
+        reset_admin_password || return 1
     fi
-    
-    # 创建systemd服务
-    create_systemd_service "$port"
-    
+
     # 启动服务
     if start_service; then
         echo
         print_success "===================== 安装完成 ====================="
         echo
-        local server_ip=$(curl -s ifconfig.me || echo "YOUR_SERVER_IP")
-        print_info "访问地址: http://$server_ip:$port"
-        print_info "默认账号: admin"
-        print_info "默认密码: admin123"
-        echo
-        print_warning "⚠️  请立即登录并修改默认密码！"
+        print_info "本机监听地址: http://127.0.0.1:$port"
+        print_info "对外访问请使用 HTTPS 反向代理。"
         echo
         print_info "常用命令："
         print_info "  管理面板: clashshare"
@@ -450,30 +425,29 @@ update_main() {
         exit 1
     fi
     
-    # 停止服务
-    stop_service
-    
-    # 更新项目
-    download_project
-    
-    # 更新Python依赖
-    install_python_dependencies
-    
-    # 读取当前端口
-    if [[ -f "$INSTALL_DIR/.port" ]]; then
-        port=$(cat "$INSTALL_DIR/.port")
-    else
-        port=$DEFAULT_PORT
+    if [[ ! -d "$INSTALL_DIR/.git" ]]; then
+        print_error "安装目录不是 Git 工作副本，请从原安装渠道升级。"
+        return 1
     fi
-    
-    # 重新创建systemd服务
-    create_systemd_service "$port"
-    
+    if [[ -n "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no)" ]]; then
+        print_error "检测到本地代码修改，请先保存再更新。"
+        return 1
+    fi
+    backup_database "/root/clashshare-upgrade-$(date -u +%Y%m%dT%H%M%S).db" || return 1
+
+    download_project || return 1
+    install_python_dependencies || return 1
+
+    local port
+    port=$(cat "$INSTALL_DIR/.port" 2>/dev/null || echo "$DEFAULT_PORT")
+    create_systemd_service "$port" || return 1
+    stop_service
+
     # 启动服务
     if start_service; then
         echo
         print_success "==================== 更新完成 ===================="
-        print_info "访问地址: http://$(curl -s ifconfig.me || echo "YOUR_SERVER_IP"):$port"
+        print_info "本机监听地址: http://127.0.0.1:$port"
         print_success "=================================================="
     else
         print_error "更新过程中出现错误"
@@ -508,10 +482,12 @@ uninstall_main() {
     systemctl daemon-reload
     
     # 备份数据库
-    if [[ -f "$INSTALL_DIR/clash_manager.db" ]] && [[ $keep_db =~ ^[Yy]$ ]]; then
-        backup_file="/root/clashshare_backup_$(date +%Y%m%d_%H%M%S).db"
-        cp "$INSTALL_DIR/clash_manager.db" "$backup_file"
-        print_success "数据库已备份到: $backup_file"
+    if [[ $keep_db =~ ^[Yy]$ ]]; then
+        backup_file="/root/clashshare_backup_$(date -u +%Y%m%dT%H%M%S).db"
+        backup_database "$backup_file" || return 1
+        if [[ -f "$backup_file" ]]; then
+            print_success "数据库已备份到: $backup_file"
+        fi
     fi
     
     # 删除安装目录
@@ -553,8 +529,9 @@ show_status() {
     print_info "访问地址: http://$server_ip:${port:-$DEFAULT_PORT}"
     
     # 数据库
-    if [[ -f "$INSTALL_DIR/clash_manager.db" ]]; then
-        db_size=$(du -h "$INSTALL_DIR/clash_manager.db" | cut -f1)
+    database=$(python3 "$INSTALL_DIR/storage.py")
+    if [[ -f "$database" ]]; then
+        db_size=$(du -h "$database" | cut -f1)
         print_info "数据库大小: $db_size"
     fi
     

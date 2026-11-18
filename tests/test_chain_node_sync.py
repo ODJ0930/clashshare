@@ -1,37 +1,18 @@
-import shutil
 import unittest
-from pathlib import Path
 
-from app import app, db, _subscription_cache
-from models import Node
+import yaml
+
+from app import db, _subscription_cache
+from test_support import isolated_app
+from models import Node, Subscription
 
 
 class DialerProxyChainSyncTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        app.config.update(TESTING=True)
-        cls.db_path = Path(app.instance_path) / 'clash_manager.db'
-        cls.backup_path = cls.db_path.with_suffix('.db.chain-test-backup')
-        cls.db_existed = cls.db_path.exists()
-        if cls.db_existed:
-            shutil.copy2(cls.db_path, cls.backup_path)
-
-    @classmethod
-    def tearDownClass(cls):
-        with app.app_context():
-            db.session.remove()
-            db.engine.dispose()
-        if cls.db_existed:
-            shutil.copy2(cls.backup_path, cls.db_path)
-            cls.backup_path.unlink(missing_ok=True)
-        else:
-            cls.db_path.unlink(missing_ok=True)
-
     def setUp(self):
-        with app.app_context():
+        self.app = isolated_app()
+        with self.app.app_context():
             _subscription_cache.clear()
             db.session.remove()
-            db.drop_all()
             db.create_all()
 
             self.front = self.add_node({
@@ -77,8 +58,9 @@ class DialerProxyChainSyncTest(unittest.TestCase):
             self.grandchild_id = self.grandchild.id
 
     def tearDown(self):
-        with app.app_context():
+        with self.app.app_context():
             db.session.remove()
+            db.engine.dispose()
 
     @staticmethod
     def add_node(config, protocol, order):
@@ -108,7 +90,7 @@ class DialerProxyChainSyncTest(unittest.TestCase):
             'udp': True
         }
 
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             response = client.put(
                 f'/api/nodes/{self.back_id}/config',
@@ -116,7 +98,7 @@ class DialerProxyChainSyncTest(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-        with app.app_context():
+        with self.app.app_context():
             chain = db.session.get(Node, self.chain_id)
             grandchild = db.session.get(Node, self.grandchild_id)
             for node in (chain, grandchild):
@@ -130,7 +112,7 @@ class DialerProxyChainSyncTest(unittest.TestCase):
                 self.assertNotIn('udp', config)
 
     def test_renaming_front_and_back_updates_chain_references(self):
-        with app.test_client() as client:
+        with self.app.test_client() as client:
             self.login(client)
             response = client.put(
                 f'/api/nodes/{self.front_id}',
@@ -144,7 +126,7 @@ class DialerProxyChainSyncTest(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
 
-        with app.app_context():
+        with self.app.app_context():
             chain = db.session.get(Node, self.chain_id)
             grandchild = db.session.get(Node, self.grandchild_id)
             chain_config = chain.get_config()
@@ -154,6 +136,27 @@ class DialerProxyChainSyncTest(unittest.TestCase):
             self.assertEqual(chain_config['__chain_dependencies'], ['front-new', 'back-new'])
             self.assertEqual(grandchild_config['dialer-proxy'], 'front-new')
             self.assertEqual(grandchild_config['__chain_dependencies'], ['front-new', 'chain'])
+
+    def test_reordering_duplicate_names_keeps_chain_bound_to_original_id(self):
+        with self.app.app_context():
+            duplicate = self.add_node({'name': 'front', 'type': 'ss', 'server': 'duplicate.example.test',
+                                      'port': 1002, 'cipher': 'aes-128-gcm', 'password': 'test'},
+                                     protocol='ss', order=10)
+            duplicate_id = duplicate.id
+            chain = db.session.get(Node, self.chain_id)
+            db.session.add(Subscription(name='chains', subscription_token='chains', nodes=[chain, duplicate]))
+            db.session.commit()
+
+        with self.app.test_client() as client:
+            self.login(client)
+            response = client.put('/api/nodes/reorder', json={'node_ids': [
+                duplicate_id, self.front_id, self.back_id, self.chain_id, self.grandchild_id
+            ]})
+            self.assertEqual(response.status_code, 200)
+            config = yaml.safe_load(client.get('/sub/subscription/chains').data)
+            by_name = {proxy['name']: proxy for proxy in config['proxies']}
+            self.assertEqual(by_name[by_name['chain']['dialer-proxy']]['server'], 'front.example.test')
+            self.assertEqual(client.delete(f'/api/nodes/{self.front_id}').status_code, 409)
 
 
 if __name__ == '__main__':

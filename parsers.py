@@ -162,12 +162,17 @@ class ProxyParser:
                 'version-hint': 'version-hint',
                 'restls-script': 'restls-script',
             }
+            if str(plugin).lower() in {'obfs', 'obfs-local', 'simple-obfs'}:
+                plugin_parts = ['obfs-local']
+                plugin_key_map = {'mode': 'obfs', 'host': 'obfs-host'}
             for opt_key, plugin_key in plugin_key_map.items():
                 if opt_key in plugin_opts and plugin_opts[opt_key] not in (None, ''):
                     plugin_parts.append(f"{plugin_key}={plugin_opts[opt_key]}")
             params.append(('plugin', ';'.join(plugin_parts)))
 
         link = f"ss://{userinfo}@{host}:{proxy['port']}"
+        if plugin:
+            link += '/'
         query = ProxyParser._build_query(params)
         if query:
             link = f'{link}?{query}'
@@ -490,10 +495,13 @@ class ProxyParser:
                             # obfs-local 插件
                             node['plugin'] = 'obfs'
                             node['plugin-opts'] = {}
-                            if 'obfs' in plugin_opts:
-                                node['plugin-opts']['mode'] = plugin_opts['obfs']
-                            if 'obfs-host' in plugin_opts:
-                                node['plugin-opts']['host'] = plugin_opts['obfs-host']
+                            # 兼容旧版本导出的 Clash 参数名，优先使用 SIP002 参数。
+                            mode = plugin_opts.get('obfs', plugin_opts.get('mode'))
+                            host = plugin_opts.get('obfs-host', plugin_opts.get('host'))
+                            if mode is not None:
+                                node['plugin-opts']['mode'] = mode
+                            if host is not None:
+                                node['plugin-opts']['host'] = host
                         
                         elif 'v2ray' in plugin_name:
                             # v2ray-plugin

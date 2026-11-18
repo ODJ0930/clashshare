@@ -102,9 +102,9 @@ sudo ./install.sh uninstall
 **安装完成后会显示：**
 - 访问地址
 - 默认账号：`admin`
-- 默认密码：`admin123`
+- 密码：安装过程中交互设置
 
-⚠️ **请立即登录并修改默认密码！**
+后台默认监听 127.0.0.1。通过 HTTPS 反向代理对外访问时，应为 /sub/ 路径配置日志脱敏。
 
 ### 2️⃣ 更新
 
@@ -213,7 +213,7 @@ sudo systemctl disable clashshare
 ├── app.py                              # 主程序
 ├── models.py                           # 数据模型
 ├── requirements.txt                    # Python依赖
-├── clash_manager.db                    # 数据库文件
+├── instance/clash_manager.db           # 数据库文件
 ├── install.sh                          # 管理脚本（自动复制）
 ├── .port                               # 端口配置
 └── ...                                 # 其他文件
@@ -274,19 +274,19 @@ sudo pip3 install -r requirements.txt
 ```bash
 # 使用备份恢复
 cd /opt/clashshare
-sudo cp clash_manager.db.backup.XXXXXX clash_manager.db
+sudo install -o clashshare -g clashshare -m 600 /path/to/backup.db instance/clash_manager.db
 sudo systemctl restart clashshare
 
 # 或删除数据库重新初始化
 cd /opt/clashshare
-sudo rm clash_manager.db
+sudo mv instance/clash_manager.db instance/clash_manager.db.old
 sudo python3 -c "from app import init_db; init_db()"
 sudo systemctl restart clashshare
 ```
 
 ## 🔒 安全建议
 
-1. **修改默认密码**：安装后立即修改默认的管理员密码
+1. **设置管理员密码**：安装时设置专用密码
 2. **防火墙配置**：只开放必要的端口
    ```bash
    # UFW (Ubuntu)

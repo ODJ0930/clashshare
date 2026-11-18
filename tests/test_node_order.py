@@ -94,7 +94,7 @@ class NodeOrderTest(unittest.TestCase):
 
     def test_requires_login(self):
         response = self.app.test_client().put('/api/nodes/reorder', json={'node_ids': self.ids})
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 401)
 
     def test_commit_failure_rolls_back(self):
         with patch.object(db.session, 'commit', side_effect=RuntimeError('test failure')):
