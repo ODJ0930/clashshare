@@ -1,321 +1,159 @@
-# Clash 订阅管理系统 - 一键安装脚本
+# ClashShare Linux 安装与运维
 
-## 📦 快速安装
+`install.sh` 面向带 systemd 的 Linux（Debian/Ubuntu、RHEL/CentOS/Rocky/Alma、Fedora），需要 root 权限、Python 3.10+（生产环境使用 3.13）、git、curl。缺少的依赖脚本会询问后自动安装。其它环境请使用 Docker 或手动运行（见 [README.md](README.md)）。
 
-### 一键安装命令
+## 安装
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/yourusername/clashshare/main/install.sh | sudo bash
-```
-
-或者下载后执行：
+推荐先下载、检查，再执行：
 
 ```bash
-wget https://raw.githubusercontent.com/yourusername/clashshare/main/install.sh
-chmod +x install.sh
-sudo ./install.sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/ODJ0930/clashshare/main/install.sh
+less install.sh
+sudo bash install.sh install
 ```
 
-## 🎯 功能特性
+安装步骤：检查依赖 → 创建系统用户 `clashshare` → 克隆代码到 `/opt/clashshare` 并切换到 `CLASHSHARE_REF`（默认 `main`）→ 在 `/opt/venvs/clashshare` 安装固定版本依赖 → 询问端口 → 写入 `/etc/clashshare/environment` → 初始化数据库并设置管理员 → 生成并启动 `clashshare.service` → 检查 `http://127.0.0.1:端口/login`。
 
-- ✅ 自动检测并安装系统依赖
-- ✅ 一键安装/更新/卸载
-- ✅ 自动配置 systemd 服务
-- ✅ 支持自定义端口
-- ✅ 重置管理员密码
-- ✅ 数据库自动备份
-- ✅ 完整的服务管理
+| 环境变量 | 作用 |
+|----------|------|
+| `CLASHSHARE_REF` | 安装/更新的分支、标签或提交，默认 `main`。生产环境建议固定标签或提交 |
+| `CLASHSHARE_PORT` | 非交互执行时的端口，默认 5000 |
+| `CLASHSHARE_REPO` | 首次安装的仓库地址 |
+| `CLASHSHARE_AUTO_ROLLBACK` | 更新失败时 `1` 自动回滚、`0` 不回滚；未设置时交互询问（非交互默认回滚） |
 
-## 📋 系统要求
+> 一行命令 `curl -fsSL .../install.sh | sudo bash` 仍可用，但会以 root 执行未经检查的远程脚本，且非交互模式不会设置管理员，需随后执行 `sudo clashshare admin-reset`。不推荐。
 
-### 支持的系统
+## 文件位置
 
-- Ubuntu 18.04+ (包括 Ubuntu 23.04+ 新版本)
-- Debian 10+ (包括 Debian 12+ 新版本)
-- CentOS 7+
-- RHEL 7+
-- Fedora 30+
+```
+/opt/clashshare/                         代码（Git 工作副本，root 所有，服务只读）
+/opt/clashshare/instance/                数据目录（clashshare 用户，0700）
+/opt/clashshare/instance/clash_manager.db
+/opt/clashshare/instance/backups/        app.py migrate 自动备份
+/opt/venvs/clashshare/                   Python 虚拟环境
+/etc/clashshare/environment              运行配置（0600 root，含 SECRET_KEY）
+/etc/systemd/system/clashshare.service   systemd 服务
+/var/backups/clashshare/                 install.sh 生成的更新前/卸载备份
+/usr/local/bin/clashshare                管理命令
+```
 
-**注意**：Debian 12 和 Ubuntu 23.04+ 的 Python 包管理限制已自动处理
+## 配置
 
-### 最低要求
+`/etc/clashshare/environment` 是唯一配置来源（unit 文件不含 `Environment=`），修改后 `sudo systemctl restart clashshare`。
 
-- Python 3.8+
-- 512MB 内存
-- 1GB 磁盘空间
-- Root 权限
+| 变量 | 默认 | 说明 |
+|------|------|------|
+| `SECRET_KEY` | 自动生成 | 会话签名密钥；更新时不会覆盖；缺失时 `serve` 拒绝启动 |
+| `PORT` | 5000 | 监听端口，用 `sudo clashshare port` 修改 |
+| `CLASHSHARE_SECURE_COOKIE` | 1 | 登录 Cookie 只经 HTTPS 发送。仅当通过纯 HTTP 本机访问（如 SSH 隧道）时设为 0 |
+| `CLASHSHARE_SYNC_INTERVAL` | 120 | 3x-ui 同步间隔（秒），由 `serve` 进程内后台线程执行 |
+| `CLASHSHARE_BIND` | 127.0.0.1 | 监听地址，一般无需修改 |
 
-## 🚀 使用指南
+## HTTPS 反向代理（必需）
 
-### 交互式菜单
+服务只监听 `127.0.0.1`。以 Nginx 为例：
 
-直接运行脚本会显示交互式菜单：
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name sub.example.com;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location /sub/ {
+        access_log off;                  # 链接中含订阅令牌
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Caddy：`sub.example.com { reverse_proxy 127.0.0.1:5000 }`（同样建议关闭 `/sub/` 的访问日志）。
+
+## 管理命令
 
 ```bash
-sudo ./install.sh
+sudo clashshare                # 交互菜单
+sudo clashshare status         # 服务状态、当前提交、监听地址、数据库大小
+sudo clashshare update         # 更新
+sudo clashshare rollback       # 回滚到上次更新前
+sudo clashshare admin-reset    # 设置/重置管理员（会先备份数据库）
+sudo clashshare port           # 修改端口
+sudo clashshare restart        # 重启并做健康检查
+sudo clashshare uninstall      # 卸载
+journalctl -u clashshare -f    # 日志
 ```
 
-菜单选项：
-```
-1) 安装
-2) 更新
-3) 卸载
-4) 重置管理员密码
-5) 修改端口
-6) 查看状态
-7) 启动服务
-8) 停止服务
-9) 重启服务
-0) 退出
-```
-
-### 命令行模式
-
-也可以直接使用命令行参数：
+## 更新
 
 ```bash
-# 安装
-sudo ./install.sh install
-
-# 更新
-sudo ./install.sh update
-
-# 卸载
-sudo ./install.sh uninstall
+sudo clashshare update                              # 更新到 main
+sudo CLASHSHARE_REF=<标签或提交> clashshare update   # 更新到指定版本
 ```
 
-## 📝 详细操作说明
+从旧版本升级时，先按“安装”一节下载最新 `install.sh`，再执行 `sudo bash install.sh update`。
 
-### 1️⃣ 安装
+更新顺序：
 
-执行安装后，脚本会：
+1. 拉取 Git 对象并解析目标版本（不改动工作区，服务仍在运行）
+2. 停止旧版 `clashshare-sync.timer` 和 `clashshare.service`
+3. 备份数据库到 `/var/backups/clashshare/pre-update-<时间>-<旧提交>.db`
+4. 切换代码到目标提交
+5. 安装 `requirements.txt` 中的固定版本依赖
+6. 以 `clashshare` 用户执行 `app.py migrate`
+7. 重新生成 unit，删除旧版 sync timer/service，`daemon-reload`
+8. 启动服务，在约 20 秒内检查 `/login` 返回 200
 
-1. 检测系统环境
-2. 自动安装缺失的依赖（Python3, pip3, git）
-3. 从 GitHub 克隆项目代码
-4. 安装 Python 依赖包
-5. 提示设置运行端口（默认 5000）
-6. 初始化数据库
-7. 创建 systemd 服务
-8. 启动服务
+任一步骤失败都会询问是否自动回滚。工作区有本地修改时更新会中止。如果 `/opt/clashshare` 不是 Git 工作副本，更新会把它整体改名为 `/opt/clashshare.pre-git-<时间>` 保留，再克隆新代码并复制 `instance/`。
 
-**安装完成后会显示：**
-- 访问地址
-- 默认账号：`admin`
-- 密码：安装过程中交互设置
+## 回滚
 
-后台默认监听 127.0.0.1。通过 HTTPS 反向代理对外访问时，应为 /sub/ 路径配置日志脱敏。
+自动：`sudo clashshare rollback`。它会停止服务，切回更新前的提交（或恢复改名保留的旧目录），重新安装依赖，用更新前备份覆盖数据库，再启动服务。**备份之后写入的数据会丢失。**
 
-### 2️⃣ 更新
-
-更新功能会：
-
-1. 停止当前运行的服务
-2. 备份数据库
-3. 从 GitHub 拉取最新代码
-4. 更新 Python 依赖
-5. 保持原有端口配置
-6. 重启服务
-
-**数据不会丢失**，数据库文件会自动保留。
-
-### 3️⃣ 卸载
-
-卸载时会询问：
-
-- 是否保留数据库文件（可选择备份到 `/root/` 目录）
-- 确认是否继续卸载
-
-卸载会删除：
-- 安装目录（`/opt/clashshare`）
-- systemd 服务配置
-- 不会删除系统依赖（Python、git 等）
-
-### 4️⃣ 重置管理员密码
-
-重置密码功能：
-
-1. 停止服务
-2. 备份数据库
-3. 提示输入新的用户名和密码
-4. 删除所有旧管理员账号
-5. 创建新管理员账号
-6. 重启服务
-
-### 5️⃣ 修改端口
-
-修改端口功能：
-
-1. 显示当前端口
-2. 提示输入新端口（1-65535）
-3. 更新 systemd 服务配置
-4. 重启服务
-
-## 🎛️ 管理面板
-
-安装完成后，系统会自动创建全局管理命令。
-
-### 进入管理面板
-
-只需输入一个简单的命令：
+手动：
 
 ```bash
-clashshare
-```
-
-### 管理面板功能
-
-进入后会显示交互式菜单：
-```
-  1) 安装
-  2) 更新
-  3) 卸载
-  4) 重置管理员密码
-  5) 修改端口
-  6) 查看状态
-  7) 启动服务
-  8) 停止服务
-  9) 重启服务
-  0) 退出
-```
-
-## 🔧 服务管理
-
-### systemd 命令
-
-```bash
-# 启动服务
-sudo systemctl start clashshare
-
-# 停止服务
 sudo systemctl stop clashshare
+sudo git -C /opt/clashshare checkout --force --detach <旧提交>
+sudo /opt/venvs/clashshare/bin/python -m pip install -r /opt/clashshare/requirements.txt
+sudo install -o clashshare -g clashshare -m 600 \
+    /var/backups/clashshare/pre-update-<时间>-<旧提交>.db /opt/clashshare/instance/clash_manager.db
+sudo rm -f /opt/clashshare/instance/clash_manager.db-wal /opt/clashshare/instance/clash_manager.db-shm
+sudo systemctl start clashshare
+```
 
-# 重启服务
-sudo systemctl restart clashshare
+旧提交和备份路径记录在 `/var/backups/clashshare/last-update`。
 
-# 查看状态
+## 卸载
+
+`sudo clashshare uninstall` 会询问：
+
+- **是否保留数据**（默认是）：数据库备份到 `/var/backups/clashshare/uninstall-<时间>.db`，并保留 `/etc/clashshare`（含 `SECRET_KEY`）；选否则删除 `/etc/clashshare`
+- **是否删除系统用户 `clashshare`**（默认否）
+
+始终删除：`clashshare.service` 及其 drop-in 目录、旧版 `clashshare-sync.service/.timer`、`/opt/clashshare`、`/opt/venvs/clashshare`、`/usr/local/bin/clashshare`。`/var/backups/clashshare/` 中的历史备份不会自动删除，不需要时请手动清理。系统软件包（Python、git 等）不会被卸载。
+
+## 故障排查
+
+```bash
 sudo systemctl status clashshare
-
-# 查看日志
-sudo journalctl -u clashshare -f
-
-# 开机自启
-sudo systemctl enable clashshare
-
-# 禁用自启
-sudo systemctl disable clashshare
+sudo journalctl -u clashshare -n 100 --no-pager
+sudo clashshare status
 ```
 
-## 📂 文件位置
-
-```
-/opt/clashshare/                        # 安装目录
-├── app.py                              # 主程序
-├── models.py                           # 数据模型
-├── requirements.txt                    # Python依赖
-├── instance/clash_manager.db           # 数据库文件
-├── install.sh                          # 管理脚本（自动复制）
-├── .port                               # 端口配置
-└── ...                                 # 其他文件
-
-/etc/systemd/system/clashshare.service  # systemd服务配置
-/usr/local/bin/clashshare               # 全局管理命令
-```
-
-## 🔍 故障排查
-
-### 服务无法启动
+- 启动即退出：多为缺少 `SECRET_KEY` 或数据库迁移失败，查看日志
+- 健康检查失败但服务在运行：确认 `PORT` 与 `CLASHSHARE_BIND`，`curl -i http://127.0.0.1:<端口>/login`
+- 页面能打开但无法登录：通过 HTTPS 访问，或在纯 HTTP 本机访问时把 `CLASHSHARE_SECURE_COOKIE` 设为 0
+- 手动执行应用命令请使用服务用户和同一配置：
 
 ```bash
-# 查看服务状态
-sudo systemctl status clashshare
-
-# 查看详细日志
-sudo journalctl -u clashshare -n 50
-
-# 检查端口占用
-sudo netstat -tlnp | grep <端口号>
-
-# 手动启动测试
 cd /opt/clashshare
-sudo python3 app.py
+sudo bash -c 'set -a; . /etc/clashshare/environment; set +a; exec runuser -u clashshare -- /opt/venvs/clashshare/bin/python -B app.py migrate'
 ```
-
-### 端口被占用
-
-```bash
-# 查看占用端口的进程
-sudo lsof -i :<端口号>
-
-# 或使用 netstat
-sudo netstat -tlnp | grep <端口号>
-
-# 修改为其他端口
-sudo ./install.sh
-# 选择选项 5) 修改端口
-```
-
-### 依赖安装失败
-
-```bash
-# 手动安装依赖
-sudo apt-get update  # Ubuntu/Debian
-sudo apt-get install -y python3 python3-pip git
-
-sudo yum install -y python3 python3-pip git  # CentOS/RHEL
-
-# 安装Python依赖
-cd /opt/clashshare
-sudo pip3 install -r requirements.txt
-```
-
-### 数据库损坏
-
-```bash
-# 使用备份恢复
-cd /opt/clashshare
-sudo install -o clashshare -g clashshare -m 600 /path/to/backup.db instance/clash_manager.db
-sudo systemctl restart clashshare
-
-# 或删除数据库重新初始化
-cd /opt/clashshare
-sudo mv instance/clash_manager.db instance/clash_manager.db.old
-sudo python3 -c "from app import init_db; init_db()"
-sudo systemctl restart clashshare
-```
-
-## 🔒 安全建议
-
-1. **设置管理员密码**：安装时设置专用密码
-2. **防火墙配置**：只开放必要的端口
-   ```bash
-   # UFW (Ubuntu)
-   sudo ufw allow 5000/tcp
-   sudo ufw enable
-   
-   # firewalld (CentOS)
-   sudo firewall-cmd --permanent --add-port=5000/tcp
-   sudo firewall-cmd --reload
-   ```
-3. **使用反向代理**：建议使用 Nginx 作为反向代理并配置 HTTPS
-4. **定期备份**：定期备份数据库文件
-5. **更新系统**：保持系统和软件包更新
-
-## 🔄 更新日志
-
-查看项目的 [CHANGELOG.md](CHANGELOG.md) 获取详细更新信息。
-
-## 📞 获取帮助
-
-- 🐛 报告问题：[GitHub Issues](https://github.com/yourusername/clashshare/issues)
-- 📖 文档：[项目 Wiki](https://github.com/yourusername/clashshare/wiki)
-- 💬 讨论：[GitHub Discussions](https://github.com/yourusername/clashshare/discussions)
-
-## 📄 许可证
-
-本项目采用 MIT 许可证。详见 [LICENSE](LICENSE) 文件。
-
----
-
-**注意**：请将上述所有的 `yourusername/clashshare` 替换为您的实际 GitHub 仓库地址。
-

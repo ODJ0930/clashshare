@@ -4,81 +4,79 @@
 
 ![示例图片](https://github.com/ODJ0930/clashshare/blob/main/example/4f0af236-ae40-4366-81d4-3440555b23c0.png?raw=true)
 
-## 🚀 一键安装（Linux 推荐）
+## 🚀 Linux 安装（systemd，推荐）
 
-### 快速开始：一键脚本
+先下载脚本、确认内容，再以 root 运行：
+
+```bash
+curl -fsSLo install.sh https://raw.githubusercontent.com/ODJ0930/clashshare/main/install.sh
+less install.sh                      # 检查脚本内容
+sudo bash install.sh install
+```
+
+可选环境变量：`CLASHSHARE_REF=<分支/标签/提交>`（默认 `main`，生产环境建议固定标签或提交）、`CLASHSHARE_PORT=5000`（非交互安装时的端口）。
+
+<details>
+<summary>一行命令安装（不推荐）</summary>
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ODJ0930/clashshare/main/install.sh | sudo bash
 ```
 
-或者使用 wget：
+⚠️ 这会以 root 直接执行未经检查的远程脚本；非交互模式下不会设置管理员账号，装完需执行 `sudo clashshare admin-reset`。
+</details>
+
+### 安装结果
+
+| 项目 | 位置 |
+|------|------|
+| 代码（Git 工作副本） | `/opt/clashshare` |
+| 虚拟环境 | `/opt/venvs/clashshare` |
+| 数据库 | `/opt/clashshare/instance/clash_manager.db` |
+| 配置（含 `SECRET_KEY`，0600 root） | `/etc/clashshare/environment` |
+| systemd 服务 | `clashshare.service`（以 `clashshare` 用户运行） |
+| 更新前备份 | `/var/backups/clashshare/` |
+
+服务只监听 `127.0.0.1:端口`，**必须通过 HTTPS 反向代理**（Nginx / Caddy）对外提供，并建议对 `/sub/` 路径关闭或脱敏访问日志（链接中含订阅令牌）。
+
+`/etc/clashshare/environment` 是唯一配置来源，修改后 `sudo systemctl restart clashshare`：
+
+```ini
+SECRET_KEY=...                    # 自动生成，更新时不会覆盖
+PORT=5000
+CLASHSHARE_SECURE_COOKIE=1        # 仅当通过纯 HTTP 在本机访问（如 SSH 隧道）时改为 0
+CLASHSHARE_SYNC_INTERVAL=120      # 3x-ui 同步间隔（秒），在 serve 进程内执行
+```
+
+### 管理命令
 
 ```bash
-wget -O install.sh https://raw.githubusercontent.com/ODJ0930/clashshare/main/install.sh
-chmod +x install.sh
-sudo ./install.sh
+sudo clashshare                # 交互菜单
+sudo clashshare update         # 更新（可配合 CLASHSHARE_REF=标签）
+sudo clashshare rollback       # 回滚到上次更新前的代码和数据库
+sudo clashshare status         # 状态、版本、监听地址
+sudo clashshare admin-reset    # 设置/重置管理员账号
+sudo clashshare port           # 修改端口
+sudo clashshare uninstall      # 卸载（可选保留数据）
+journalctl -u clashshare -f    # 查看日志
 ```
 
-### 功能菜单
+**更新流程**：停止服务 → 备份数据库到 `/var/backups/clashshare/` → 切换代码 → 安装固定版本依赖 → `app.py migrate` → 刷新 systemd 配置 → 启动并检查 `/login`。任一步失败会提示自动回滚（`CLASHSHARE_AUTO_ROLLBACK=1/0` 可预设）。旧版的 `clashshare-sync.timer` 会在更新时自动移除。
 
-执行脚本后会显示交互式菜单：
-- ✅ 安装 - 自动检测并安装依赖
-- 🔄 更新 - 保留数据更新到最新版
-- 🗑️ 卸载 - 可选保留数据库
-- 🔑 重置管理员密码
-- 🔧 修改运行端口
-- 📊 查看运行状态
-- 🎯 服务管理（启动/停止/重启）
+📖 详细说明见 [INSTALL.md](INSTALL.md)
 
-### 安装后
-
-安装完成后，通过浏览器访问：
-```
-http://127.0.0.1:5000
-```
-
-**默认账号：**
-- 用户名: `admin`
-- 密码：安装时设置，手动安装可先运行 `python app.py admin-reset`
-
-远程访问请使用 HTTPS 反向代理。
-
-### 管理面板
-
-安装完成后，只需输入一个命令即可进入管理面板：
+## 🐳 Docker
 
 ```bash
-clashshare
+docker build -t clashshare .
+echo "SECRET_KEY=$(openssl rand -hex 32)" > clashshare.env     # 保存好，重启后需保持不变
+docker run -d --name clashshare --restart unless-stopped \
+  --env-file clashshare.env -p 127.0.0.1:5000:5000 \
+  -v clashshare-data:/app/instance clashshare
+docker exec -it clashshare python app.py admin-reset
 ```
 
-管理面板提供：
-- 更新程序
-- 重置管理员密码
-- 修改运行端口
-- 查看服务状态
-- 服务管理（启动/停止/重启）
-
-### 服务管理
-
-```bash
-# 启动服务
-sudo systemctl start clashshare
-
-# 停止服务
-sudo systemctl stop clashshare
-
-# 重启服务
-sudo systemctl restart clashshare
-
-# 查看状态
-sudo systemctl status clashshare
-
-# 查看日志
-sudo journalctl -u clashshare -f
-```
-
-📖 **详细安装文档**: [INSTALL.md](INSTALL.md)
+容器默认 `CLASHSHARE_SECURE_COOKIE=1`，请经 HTTPS 反向代理访问；仅本机 HTTP 测试时加 `-e CLASHSHARE_SECURE_COOKIE=0`。升级镜像后服务启动时会自动迁移数据库（升级前建议先备份数据卷）。
 
 ---
 
@@ -102,107 +100,29 @@ sudo journalctl -u clashshare -f
 
 ## 📦 系统要求
 
-### Linux 一键安装
-- **支持系统**: Ubuntu 18.04+, Debian 10+, CentOS 7+, RHEL 7+, Fedora 30+
-- **Python**: 3.8+ （脚本会自动安装）
-- **权限**: Root
-- **内存**: 512MB+
-- **磁盘**: 1GB+
-
-### 手动安装
-- **Python**: 3.7 或更高版本
-- **操作系统**: Windows / Linux / macOS
-- **网络**: 能够访问机场订阅链接或自定义节点
+- **Linux 脚本安装**：systemd 发行版（Debian/Ubuntu、RHEL/CentOS/Rocky/Alma、Fedora），Python 3.10+（生产环境使用 3.13），root 权限
+- **手动运行 / 开发**：Python 3.10+，Windows / Linux / macOS
+- **网络**：能访问机场订阅链接；对外服务需要域名和 HTTPS 反向代理
 
 ---
 
-## 🚀 手动安装（Windows/macOS）
-
-### 第一步：安装 Python
-
-#### Windows
-
-1. 访问 [Python官网](https://www.python.org/downloads/) 下载 Python
-2. 运行安装程序，**务必勾选** "Add Python to PATH"
-3. 验证安装：
-```bash
-python --version
-# 应该显示: Python 3.x.x
-```
-
-#### Linux (Ubuntu/Debian)
+## 🛠️ 手动运行（开发 / Windows / macOS）
 
 ```bash
-sudo apt update
-sudo apt install python3 python3-pip
-python3 --version
-```
-
-#### macOS
-
-```bash
-# 使用 Homebrew 安装
-brew install python3
-python3 --version
-```
-
-### 第二步：下载项目
-
-```bash
-# 方法1: 使用 git clone（推荐）
-apt install git
 git clone https://github.com/ODJ0930/clashshare.git
 cd clashshare
+python3 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt      # 版本已固定
 
-# 方法2: 下载 ZIP 文件后解压
-# 然后在命令行中进入项目目录
-cd clashshare
+export SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')   # 必需，生产环境请固定保存
+python app.py admin-reset            # 初始化数据库并设置管理员
+python app.py serve                  # 启动，默认 http://127.0.0.1:5000
 ```
 
-### 第三步：安装依赖
+常用环境变量：`PORT`（端口）、`CLASHSHARE_BIND`（监听地址，默认 `127.0.0.1`）、`CLASHSHARE_SECURE_COOKIE`（`1` 时 Cookie 只走 HTTPS）、`CLASHSHARE_SYNC_INTERVAL`（3x-ui 同步间隔秒数，默认 120）。
 
-在项目目录下运行：
-
-```bash
-# Windows
-pip install -r requirements.txt --break-system-packages
-
-# Linux/macOS
-pip install -r requirements.txt --break-system-packages
-
-# 如果提示权限错误，使用
-pip install --user -r requirements.txt
-```
-
-**常见依赖说明：**
-- `Flask`: Web 框架
-- `Flask-SQLAlchemy`: 数据库 ORM
-- `requests`: HTTP 请求库
-- `PyYAML`: YAML 配置文件处理
-
-### 第四步：启动 Web 管理界面
-
-```bash
-# Windows 用 Python 启动
-python app.py
-
-# Linux/macOS用 Python 启动
-python3 app.py
-```
-
-### 第五步：访问管理界面
-
-启动成功后，在浏览器中打开：
-
-```
-http://127.0.0.1:5000
-```
-
-**默认登录信息：**
-- 用户名: `admin`
-- 密码：安装时设置，手动安装可先运行 `python app.py admin-reset`
-
-远程访问请使用 HTTPS 反向代理。
+升级代码后执行 `python app.py migrate`（先自动备份到 `instance/backups/`，再执行数据库迁移）；`serve` 启动时也会自动迁移。
 
 ---
 
@@ -256,57 +176,12 @@ http://127.0.0.1:5000
 
 ## 🛠️ 故障排除
 
-### 问题1：提示 "No module named 'xxx'"
-
-**解决方法：**
-```bash
-# 重新安装依赖
-pip install -r requirements.txt --upgrade
-```
-
-### 问题2：端口被占用
-
-**错误信息：** `Address already in use`
-
-**解决方法：**
-```bash
-# Windows - 查找占用 5000 端口的进程
-netstat -ano | findstr :5000
-taskkill /PID <进程ID> /F
-
-# Linux/macOS
-lsof -i :5000
-kill -9 <PID>
-
-# 或修改端口（在 app.py 最后一行）
-app.run(debug=True, host='0.0.0.0', port=5001)  # 改为其他端口
-```
-
-### 问题3：数据库错误
-
-**解决方法：**
-```bash
-# 备份数据库（如果有重要数据）
-copy instance\clash_manager.db instance\clash_manager.db.backup
-
-# 重置数据库
-python reset_database.py
-
-# 或删除数据库重新初始化
-del instance\clash_manager.db  # Windows
-rm instance/clash_manager.db   # Linux/macOS
-
-# 重新启动应用
-python app.py
-```
-
-### 问题4：无法访问 Web 界面
-
-**检查步骤：**
-1. 确认应用已启动（控制台显示"Running on..."）
-2. 检查防火墙是否拦截
-3. 尝试使用 `http://localhost:5000` 而不是 127.0.0.1
-4. 确认浏览器没有使用代理
+- **服务启动失败**：`journalctl -u clashshare -n 100 --no-pager`。缺少 `SECRET_KEY` 时 `serve` 会拒绝启动，检查 `/etc/clashshare/environment`。
+- **No module named 'xxx'**：脚本安装执行 `sudo clashshare update`；手动运行时在虚拟环境中 `pip install -r requirements.txt`。
+- **端口被占用**：`sudo clashshare port` 修改端口（写入 `/etc/clashshare/environment`），并同步修改反向代理上游；手动运行时设置 `PORT` 环境变量。
+- **能打开页面但无法登录**：`CLASHSHARE_SECURE_COOKIE=1` 时只能通过 HTTPS 登录；纯 HTTP 本地访问需设为 `0`。
+- **更新后异常**：`sudo clashshare rollback` 回到更新前的代码和数据库；手动恢复备份见 [INSTALL.md](INSTALL.md#回滚)。
+- **外网无法访问**：服务默认只监听 `127.0.0.1`，这是预期行为，请配置 HTTPS 反向代理。
 
 ---
 
@@ -405,8 +280,7 @@ ss://YWVzLTI1Ni1nY206cGFzc3dvcmRAMTkyLjE2OC4xLjE6ODM4OA==#测试节点
 ## 📚 更多文档
 
 - [启动说明.md](启动说明.md) - 详细的启动和配置说明
-- [QUICKSTART.md](QUICKSTART.md) - 快速入门指南
-- [WEB_功能说明.md](WEB_功能说明.md) - Web 功能详解
+- [INSTALL.md](INSTALL.md) - Linux 安装、更新、回滚与卸载
 
 ---
 
@@ -433,7 +307,7 @@ ss://YWVzLTI1Ni1nY206cGFzc3dvcmRAMTkyLjE2OC4xLjE6ODM4OA==#测试节点
    - 停用用户会立即关闭订阅下载。定时同步会在 3x-ui 停用该用户的专属客户端，并根据用量执行用户总流量限制。
    - 共享节点凭证由代理后端管理，已发放的共享凭证需要在对应后端撤销。
    - 用户页按专属客户端执行流量上限、到期和删除。全局 3x-ui 管理页维护入站设置。
-   - 订阅下载使用最多 5 分钟的本地快照。systemd 安装会启用定时同步，手动启动可定期运行 python app.py sync-xui。
+   - 订阅下载使用最多 5 分钟的本地快照。3x-ui 同步由 `serve` 进程内的后台线程每 `CLASHSHARE_SYNC_INTERVAL` 秒（默认 120）执行，不再需要 systemd 定时器。
 
 ---
 
