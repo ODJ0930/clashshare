@@ -1,6 +1,8 @@
-pyyaml>=6.0
-requests>=2.31.0
-flask>=3.0.0
-flask-sqlalchemy>=3.1.0
-werkzeug>=3.0.0
-waitress>=3.0.2,<4
+# 固定为生产环境（Python 3.13）验证过的版本，升级时请同时更新此文件并完整测试
+PyYAML==6.0.2
+requests==2.32.3
+flask==3.1.1
+flask-sqlalchemy==3.1.1
+werkzeug==3.1.3
+waitress==3.0.2
+sqlalchemy==2.0.40
