@@ -22,25 +22,53 @@ jobs:
   build-and-push:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
-      # 只有推送到本仓库（非 PR）且配置了 Docker Hub 凭据时才登录和推送；
-      # PR（包括来自 fork 的 PR）只构建验证 Dockerfile，不接触任何密钥。
-      PUSH_IMAGE: ${{ github.event_name != 'pull_request' && secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
-      IMAGE_REPO: ${{ secrets.DOCKER_USERNAME || 'local' }}/clashshare
+      # 非 PR 事件自动推送到 GitHub Container Registry (GHCR)；
+      # 若额外配置了 Docker Hub 凭据则同步推送到 Docker Hub；
+      # PR（包括来自 fork 的 PR）仅构建验证 Dockerfile，不登录也不推送。
+      PUSH_GHCR: ${{ github.event_name != 'pull_request' }}
+      PUSH_DOCKERHUB: ${{ github.event_name != 'pull_request' && secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
 
     steps:
     - name: Checkout
       uses: actions/checkout@v4
 
+    - name: Resolve target images
+      id: targets
+      env:
+        DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      run: |
+        GHCR_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+        echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
+        {
+          echo "images<<EOF"
+          echo "${GHCR_IMAGE}"
+          if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
+            echo "${DOCKER_USERNAME}/clashshare"
+          fi
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Set up QEMU
-      if: env.PUSH_IMAGE == 'true'
+      if: env.PUSH_GHCR == 'true'
       uses: docker/setup-qemu-action@v3
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v3
 
+    - name: Log in to GitHub Container Registry
+      if: env.PUSH_GHCR == 'true'
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
     - name: Log in to Docker Hub
-      if: env.PUSH_IMAGE == 'true'
+      if: env.PUSH_DOCKERHUB == 'true'
       uses: docker/login-action@v3
       with:
         username: ${{ secrets.DOCKER_USERNAME }}
@@ -50,7 +78,7 @@ jobs:
       id: meta
       uses: docker/metadata-action@v5
       with:
-        images: ${{ env.IMAGE_REPO }}
+        images: ${{ steps.targets.outputs.images }}
         tags: |
           type=ref,event=branch
           type=ref,event=pr
@@ -64,13 +92,13 @@ jobs:
       with:
         context: .
         # PR 只构建 amd64 以加快验证；发布时构建多架构
-        platforms: ${{ env.PUSH_IMAGE == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: ${{ env.PUSH_IMAGE == 'true' }}
+        platforms: ${{ env.PUSH_GHCR == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+        push: ${{ env.PUSH_GHCR == 'true' }}
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
 
     - name: Inspect pushed image
-      if: env.PUSH_IMAGE == 'true'
-      run: docker buildx imagetools inspect "${IMAGE_REPO}:sha-${GITHUB_SHA::7}"
+      if: env.PUSH_GHCR == 'true'
+      run: docker buildx imagetools inspect "${{ steps.targets.outputs.ghcr_image }}:sha-${GITHUB_SHA::7}"

@@ -2,7 +2,25 @@
 
 一个简单而强大的工具，用于将各种代理协议订阅转换为 Clash Meta 配置文件。
 
-![示例图片](https://github.com/ODJ0930/clashshare/blob/main/example/4f0af236-ae40-4366-81d4-3440555b23c0.png?raw=true)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="example/dashboard-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="example/dashboard-overview-light.png">
+  <img alt="ClashShare 概览面板" src="example/dashboard-overview-light.png">
+</picture>
+
+<details>
+<summary>更多界面预览（节点管理 / 用户管理 / 3x-ui 后端）</summary>
+
+#### 节点管理
+![节点管理](example/dashboard-nodes.png)
+
+#### 用户管理
+![用户管理](example/dashboard-users.png)
+
+#### 3x-ui 后端
+![3x-ui 后端](example/dashboard-xui.png)
+
+</details>
 
 ## 🚀 Linux 安装（systemd，推荐）
 
@@ -70,14 +88,18 @@ journalctl -u clashshare -f    # 查看日志
 
 ## 🐳 Docker
 
+预构建多架构镜像（`linux/amd64`、`linux/arm64`）随 Releases 自动发布至 GitHub Packages：
+
 ```bash
-docker build -t clashshare .
 echo "SECRET_KEY=$(openssl rand -hex 32)" > clashshare.env     # 保存好，重启后需保持不变
 docker run -d --name clashshare --restart unless-stopped \
   --env-file clashshare.env -p 127.0.0.1:5000:5000 \
-  -v clashshare-data:/app/instance clashshare
+  -v clashshare-data:/app/instance \
+  ghcr.io/odj0930/clashshare:latest
 docker exec -it clashshare python app.py admin-reset
 ```
+
+生产环境建议固定版本标签（如 `ghcr.io/odj0930/clashshare:2.3.0`，版本列表见 [Releases](https://github.com/ODJ0930/clashshare/releases)）。如需本地自行构建镜像，将上面的镜像名替换为本地构建的 `clashshare`（`docker build -t clashshare .`）即可。
 
 容器默认 `CLASHSHARE_SECURE_COOKIE=1`，请经 HTTPS 反向代理访问（建议同时配置 `-e CLASHSHARE_TRUST_PROXY=1`；若反代改写了 `Host` 且未传 `X-Forwarded-Host`，另设 `CLASHSHARE_ALLOWED_ORIGINS`）；仅本机 HTTP 测试时加 `-e CLASHSHARE_SECURE_COOKIE=0`。升级镜像后服务启动时会自动迁移数据库（升级前建议先备份数据卷）。
 
@@ -316,7 +338,7 @@ ss://YWVzLTI1Ni1nY206cGFzc3dvcmRAMTkyLjE2OC4xLjE6ODM4OA==#测试节点
 
 ## 🔄 更新日志
 
-### v2.3 (2026-12-07)
+### v2.3.0 (2026-12-07)
 - 🎨 **管理界面重构**：引入设计令牌统一样式表（`app.css`），支持自动浅色/暗色主题、响应式侧栏与数据表、概览面板（协议分布/接近上限用户/3x-ui 后端状态），直接输出 SVG 图标与本地国旗
 - ✨ **前端交互与安全重构**：全量 HTML 转义防 XSS、去除内联事件适配严格 CSP、统一 `api()` 请求层与防重复提交、Toast/无障碍对话框、二维拖拽/键盘/指定位置节点排序、订阅分组启停开关、远端删除失败时支持“仅删除本地记录”
 - 🛡️ **后端与会话安全加固**：每会话 CSRF Token + Origin/Referer 校验、登录限速（429）、改密自动失效旧会话、启动强制校验 `SECRET_KEY`、批量导入防 SSRF（仅 `http/https`、拒绝内网/元数据地址、限制重定向与大小）
