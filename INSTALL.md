@@ -46,8 +46,11 @@ sudo bash install.sh install
 | `SECRET_KEY` | 自动生成 | 会话签名密钥；更新时不会覆盖；缺失时 `serve` 拒绝启动 |
 | `PORT` | 5000 | 监听端口，用 `sudo clashshare port` 修改 |
 | `CLASHSHARE_SECURE_COOKIE` | 1 | 登录 Cookie 只经 HTTPS 发送。仅当通过纯 HTTP 本机访问（如 SSH 隧道）时设为 0 |
-| `CLASHSHARE_SYNC_INTERVAL` | 120 | 3x-ui 同步间隔（秒），由 `serve` 进程内后台线程执行 |
+| `CLASHSHARE_SYNC_INTERVAL` | 120 | 3x-ui 同步间隔（秒，最小 30），由 `serve` 进程内后台线程执行 |
+| `CLASHSHARE_ALLOWED_ORIGINS` | 空 | 后台写操作会校验浏览器 `Origin`。若反代改写了 `Host` 且未传 `X-Forwarded-Host`，填写对外域名（逗号分隔，如 `panel.example.com`） |
+| `CLASHSHARE_TRUST_PROXY` | 未设置（=0） | 设为 `1` 信任单层反向代理的 `X-Forwarded-For/Proto/Host`，推荐在反代环境下开启以准确统计登录限速 IP |
 | `CLASHSHARE_BIND` | 127.0.0.1 | 监听地址，一般无需修改 |
+| `CLASHSHARE_DB` | `/opt/clashshare/instance/clash_manager.db` | 自定义 SQLite 数据库路径；`migrate` 备份也会存放在该数据库同级 `backups/` 目录 |
 
 ## HTTPS 反向代理（必需）
 
@@ -69,13 +72,14 @@ server {
     location / {
         proxy_pass http://127.0.0.1:5000;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
 
-Caddy：`sub.example.com { reverse_proxy 127.0.0.1:5000 }`（同样建议关闭 `/sub/` 的访问日志）。
+Caddy：`sub.example.com { reverse_proxy 127.0.0.1:5000 }`（同样建议关闭 `/sub/` 的访问日志）。配置好反向代理后，建议在 `/etc/clashshare/environment` 中添加 `CLASHSHARE_TRUST_PROXY=1` 并重启服务。
 
 ## 管理命令
 
@@ -151,6 +155,9 @@ sudo clashshare status
 - 启动即退出：多为缺少 `SECRET_KEY` 或数据库迁移失败，查看日志
 - 健康检查失败但服务在运行：确认 `PORT` 与 `CLASHSHARE_BIND`，`curl -i http://127.0.0.1:<端口>/login`
 - 页面能打开但无法登录：通过 HTTPS 访问，或在纯 HTTP 本机访问时把 `CLASHSHARE_SECURE_COOKIE` 设为 0
+- 写操作返回 403 / 提示来源或 CSRF 校验失败：确认反向代理透传了 `Host` 或 `X-Forwarded-Host`，或在 `/etc/clashshare/environment` 中设置 `CLASHSHARE_ALLOWED_ORIGINS=你的域名` 后重启服务
+- 登录返回 429（请求过于频繁）：触发登录限速（同 IP+账号 5 次/5 分钟，同 IP 20 次），请等待 5 分钟后重试；若经反代访问请开启 `CLASHSHARE_TRUST_PROXY=1`
+- 手动运行 `app.py sync-xui` 退出码为 3：数据库结构落后于当前代码，先按下方命令执行 `app.py migrate`
 - 手动执行应用命令请使用服务用户和同一配置：
 
 ```bash
